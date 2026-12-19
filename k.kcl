@@ -1,0 +1,9 @@
+package {
+    name = "gfx"
+    version = "0.8.3"
+    license = "MIT"
+    description = "K graphics, audio, and UI native backend (SDL3 GPU + Nuklear)"
+}
+toolchain { version = ">=0.8.3" }
+dependencies {}
+build { entry = "gfx.k" output = "build" }
