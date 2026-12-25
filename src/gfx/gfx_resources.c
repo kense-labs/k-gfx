@@ -103,7 +103,7 @@ static SDL_GPUTransferBuffer *gfx_transfer(uint32_t size, bool upload) {
    alignment (otherwise SDL copies the data again into a temporary buffer of
    its own); that is also a multiple of every texel block size, as Vulkan
    asks. Buffer uploads start on a 16-byte one. */
-#define GFX_STAGING_SIZE (4u << 20)
+#define GFX_STAGING_SIZE (16u << 20)
 static SDL_GPUTransferBuffer *gfx_staging;
 static uint32_t gfx_staging_used;
 
@@ -194,6 +194,7 @@ static bool gfx_upload_buffer(SDL_GPUBuffer *buf, uint32_t offset, const void *d
     SDL_UploadToGPUBuffer(cp, &src, &dst, cycle);
     SDL_EndGPUCopyPass(cp);
     gfx_staging_done(tb);
+    gfx.cur_stats.bytes_uploaded += total;
     return gfx_copy_done(cb, fresh);
 }
 
@@ -277,6 +278,29 @@ uint8_t k_gfx_read_buffer(k_gfx_buffer b, int64_t offset, k_gfx_bytes out) {
     }
     SDL_ReleaseGPUTransferBuffer(gfx.dev, tb);
     return ok;
+}
+
+uint8_t k_gfx_copy_buffer(k_gfx_buffer src, int64_t src_offset, k_gfx_buffer dst,
+                          int64_t dst_offset, int64_t size) {
+    if (!gfx_need_device("copy_buffer")) return 0;
+    gfx_buffer_slot *ss = gfx_buffer_slot_of(src);
+    gfx_buffer_slot *ds = gfx_buffer_slot_of(dst);
+    if (!ss || !ds) return 0;
+    if (src_offset < 0 || dst_offset < 0 || size < 0 ||
+        src_offset + size > (int64_t)ss->size || dst_offset + size > (int64_t)ds->size)
+        return gfx_misuse("copy_buffer: %lld bytes from %lld (of %u) to %lld (of %u) out of range",
+                          (long long)size, (long long)src_offset, ss->size,
+                          (long long)dst_offset, ds->size);
+    if (!size) return 1;
+    SDL_GPUCommandBuffer *cb = gfx_copy_cmd(false, "copy_buffer");
+    if (!cb) return 0;
+    SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass(cb);
+    SDL_GPUBufferLocation s_loc = { ss->buf, (Uint32)src_offset };
+    SDL_GPUBufferLocation d_loc = { ds->buf, (Uint32)dst_offset };
+    SDL_CopyGPUBufferToBuffer(cp, &s_loc, &d_loc, (Uint32)size,
+                              dst_offset == 0 && size == (int64_t)ds->size);
+    SDL_EndGPUCopyPass(cp);
+    return 1;
 }
 
 int64_t k_gfx_buffer_size(k_gfx_buffer b) {
@@ -642,6 +666,114 @@ k_gfx_texture k_gfx_load_texture(k_gfx_bytes path, int64_t flags) {
     }
     SDL_DestroySurface(rgba);
     return h;
+}
+
+uint8_t k_gfx_blit_texture(k_gfx_texture src, const k_gfx_region *src_region,
+                           k_gfx_texture dst, const k_gfx_region *dst_region, int64_t filter) {
+    if (!gfx_need_device("blit_texture")) return 0;
+    gfx_texture_slot *ss = gfx_texture_slot_of(src);
+    gfx_texture_slot *ds = gfx_texture_slot_of(dst);
+    if (!ss || !ds) return 0;
+    if (!(ss->usage & SDL_GPU_TEXTUREUSAGE_SAMPLER))
+        return gfx_misuse("blit_texture: source texture was not created SAMPLED");
+    if (!(ds->usage & SDL_GPU_TEXTUREUSAGE_COLOR_TARGET))
+        return gfx_misuse("blit_texture: destination texture was not created COLOR_TARGET");
+    if (gfx_is_depth(ss->format) || gfx_is_depth(ds->format))
+        return gfx_misuse("blit_texture: cannot blit depth textures");
+    k_gfx_region sr = *src_region;
+    k_gfx_region dr = *dst_region;
+    int32_t slayers = ss->desc.kind == K_GFX_TEXTURE_CUBE ? 6
+                    : ss->desc.kind == K_GFX_TEXTURE_2D ? 1 : ss->desc.depth;
+    int32_t dlayers = ds->desc.kind == K_GFX_TEXTURE_CUBE ? 6
+                    : ds->desc.kind == K_GFX_TEXTURE_2D ? 1 : ds->desc.depth;
+    if (sr.mip < 0 || sr.mip >= ss->desc.mips || sr.layer < 0 || sr.layer >= slayers ||
+        dr.mip < 0 || dr.mip >= ds->desc.mips || dr.layer < 0 || dr.layer >= dlayers)
+        return gfx_misuse("blit_texture: mip or layer out of range");
+    int32_t smw = gfx_mip_size(ss->desc.width, sr.mip), smh = gfx_mip_size(ss->desc.height, sr.mip);
+    int32_t dmw = gfx_mip_size(ds->desc.width, dr.mip), dmh = gfx_mip_size(ds->desc.height, dr.mip);
+    if (sr.w <= 0) { sr.x = 0; sr.y = 0; sr.w = smw; sr.h = smh; }
+    if (dr.w <= 0) { dr.x = 0; dr.y = 0; dr.w = dmw; dr.h = dmh; }
+    if (sr.x < 0 || sr.y < 0 || sr.w <= 0 || sr.h <= 0 || sr.x + sr.w > smw || sr.y + sr.h > smh ||
+        dr.x < 0 || dr.y < 0 || dr.w <= 0 || dr.h <= 0 || dr.x + dr.w > dmw || dr.y + dr.h > dmh)
+        return gfx_misuse("blit_texture: region out of bounds");
+    SDL_GPUCommandBuffer *cb = gfx_copy_cmd(false, "blit_texture");
+    if (!cb) return 0;
+    SDL_GPUBlitInfo info;
+    SDL_zero(info);
+    info.source.texture = ss->tex;
+    info.source.mip_level = (Uint32)sr.mip;
+    info.source.layer_or_depth_plane = (Uint32)sr.layer;
+    info.source.x = (Uint32)sr.x;
+    info.source.y = (Uint32)sr.y;
+    info.source.w = (Uint32)sr.w;
+    info.source.h = (Uint32)sr.h;
+    info.destination.texture = ds->tex;
+    info.destination.mip_level = (Uint32)dr.mip;
+    info.destination.layer_or_depth_plane = (Uint32)dr.layer;
+    info.destination.x = (Uint32)dr.x;
+    info.destination.y = (Uint32)dr.y;
+    info.destination.w = (Uint32)dr.w;
+    info.destination.h = (Uint32)dr.h;
+    info.load_op = (dr.x == 0 && dr.y == 0 && dr.w == dmw && dr.h == dmh)
+                       ? SDL_GPU_LOADOP_DONT_CARE : SDL_GPU_LOADOP_LOAD;
+    info.filter = filter == K_GFX_NEAREST ? SDL_GPU_FILTER_NEAREST : SDL_GPU_FILTER_LINEAR;
+    SDL_BlitGPUTexture(cb, &info);
+    return 1;
+}
+
+uint8_t k_gfx_copy_texture(k_gfx_texture src, const k_gfx_region *src_region,
+                           k_gfx_texture dst, const k_gfx_region *dst_region) {
+    if (!gfx_need_device("copy_texture")) return 0;
+    gfx_texture_slot *ss = gfx_texture_slot_of(src);
+    gfx_texture_slot *ds = gfx_texture_slot_of(dst);
+    if (!ss || !ds) return 0;
+    if (ss->format != ds->format)
+        return gfx_misuse("copy_texture: source and destination textures must have the same format");
+    k_gfx_region sr = *src_region;
+    k_gfx_region dr = *dst_region;
+    int32_t slayers = ss->desc.kind == K_GFX_TEXTURE_CUBE ? 6
+                    : ss->desc.kind == K_GFX_TEXTURE_2D ? 1 : ss->desc.depth;
+    int32_t dlayers = ds->desc.kind == K_GFX_TEXTURE_CUBE ? 6
+                    : ds->desc.kind == K_GFX_TEXTURE_2D ? 1 : ds->desc.depth;
+    if (sr.mip < 0 || sr.mip >= ss->desc.mips || sr.layer < 0 || sr.layer >= slayers ||
+        dr.mip < 0 || dr.mip >= ds->desc.mips || dr.layer < 0 || dr.layer >= dlayers)
+        return gfx_misuse("copy_texture: mip or layer out of range");
+    int32_t smw = gfx_mip_size(ss->desc.width, sr.mip), smh = gfx_mip_size(ss->desc.height, sr.mip);
+    int32_t smd = ss->desc.kind == K_GFX_TEXTURE_3D ? gfx_mip_size(ss->desc.depth, sr.mip) : 1;
+    int32_t dmw = gfx_mip_size(ds->desc.width, dr.mip), dmh = gfx_mip_size(ds->desc.height, dr.mip);
+    int32_t dmd = ds->desc.kind == K_GFX_TEXTURE_3D ? gfx_mip_size(ds->desc.depth, dr.mip) : 1;
+    if (sr.w <= 0) { sr.x = 0; sr.y = 0; sr.z = 0; sr.w = smw; sr.h = smh; sr.d = smd; }
+    if (sr.d <= 0) sr.d = 1;
+    if (dr.w <= 0) { dr.w = sr.w; dr.h = sr.h; dr.d = sr.d; }
+    if (dr.d <= 0) dr.d = sr.d;
+    if (sr.w != dr.w || sr.h != dr.h || sr.d != dr.d ||
+        sr.x < 0 || sr.y < 0 || sr.z < 0 || sr.x + sr.w > smw || sr.y + sr.h > smh || sr.z + sr.d > smd ||
+        dr.x < 0 || dr.y < 0 || dr.z < 0 || dr.x + dr.w > dmw || dr.y + dr.h > dmh || dr.z + dr.d > dmd)
+        return gfx_misuse("copy_texture: region size mismatch or out of bounds");
+    SDL_GPUCommandBuffer *cb = gfx_copy_cmd(false, "copy_texture");
+    if (!cb) return 0;
+    SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass(cb);
+    SDL_GPUTextureLocation s_loc;
+    SDL_GPUTextureLocation d_loc;
+    SDL_zero(s_loc);
+    SDL_zero(d_loc);
+    s_loc.texture = ss->tex;
+    s_loc.mip_level = (Uint32)sr.mip;
+    s_loc.layer = (Uint32)sr.layer;
+    s_loc.x = (Uint32)sr.x;
+    s_loc.y = (Uint32)sr.y;
+    s_loc.z = (Uint32)sr.z;
+    d_loc.texture = ds->tex;
+    d_loc.mip_level = (Uint32)dr.mip;
+    d_loc.layer = (Uint32)dr.layer;
+    d_loc.x = (Uint32)dr.x;
+    d_loc.y = (Uint32)dr.y;
+    d_loc.z = (Uint32)dr.z;
+    bool cycle_dst = (dr.x == 0 && dr.y == 0 && dr.z == 0 && dr.w == dmw && dr.h == dmh && dr.d == dmd
+                      && ds->desc.mips == 1 && dlayers == 1);
+    SDL_CopyGPUTextureToTexture(cp, &s_loc, &d_loc, (Uint32)sr.w, (Uint32)sr.h, (Uint32)sr.d, cycle_dst);
+    SDL_EndGPUCopyPass(cp);
+    return 1;
 }
 
 void k_gfx_generate_mips(k_gfx_texture t) {

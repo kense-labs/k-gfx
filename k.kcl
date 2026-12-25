@@ -1,6 +1,6 @@
 package {
     name = "gfx"
-    version = "0.8.3"
+    version = "1.0.0"
     license = "MIT"
     description = "K graphics, audio, and UI native backend (SDL3 GPU + Nuklear)"
 }

@@ -5,8 +5,9 @@
 namespace audio;
 import std;
 
-let MAX_SOUNDS: i32 = 256;
-let MAX_VOICES: i32 = 64;
+let MAX_SOUNDS: i32 = 512;
+let MAX_VOICES: i32 = 128;
+let MAX_BUSES: i32 = 8;
 
 // Zero means no resource. Handles are not reused after release or close.
 struct Sound { id: u64 }
@@ -49,7 +50,7 @@ fn create_sound(samples: const f32[:], sample_rate: i64 = 48000,
 // a stale nonzero handle returns false with an error.
 extern fn release_sound(sound: Sound) -> bool = "k_audio_release_sound";
 
-// Each play starts an independent voice. Limits: 256 sounds, 64 simultaneous
+// Each play starts an independent voice. Limits: 512 sounds, 128 simultaneous
 // voices. Completed voices recycle automatically; exhaustion never steals.
 // volume: 0..1; pan: -1 (left)..1 (right), 0 centered; pitch: 0.125..8.
 // Pan attenuates the opposite channel (stereo balance). Pitch changes speed
@@ -70,6 +71,16 @@ extern fn stop_all() = "k_audio_stop_all";
 // Update without restarting. A completed voice returns false with an error.
 extern fn set_voice(voice: Voice, volume: f32,
                     pan: f32, pitch: f32) -> bool = "k_audio_set_voice";
+// Real-time per-voice 2nd-order RBJ low-pass filter (Hz, 0 = bypass) for wall occlusion / air absorption.
+extern fn set_voice_filter(voice: Voice, cutoff_hz: f32) -> bool = "k_audio_set_voice_filter";
+// Route a playing voice to one of 8 real-time DSP buses (0..7) with reverb send gain (0..1).
+extern fn set_voice_bus(voice: Voice, bus_id: i64, reverb_send: f32) -> bool = "k_audio_set_voice_bus";
+// Real-time binaural ITD/ILD + head-shadow HRTF spatializer (azimuth rad: -pi..pi, +right; dist<=0 disables).
+extern fn set_voice_hrtf(voice: Voice, azimuth_rad: f32, elevation_rad: f32, distance_m: f32) -> bool = "k_audio_set_voice_hrtf";
+// Configure real-time stereo Freeverb room reverb on a bus (0..7; wet=0 bypasses).
+extern fn set_bus_reverb(bus_id: i64, wet: f32, room_size: f32, damping: f32) -> bool = "k_audio_set_bus_reverb";
+// Configure real-time bus compressor & cross-bus sidechain ducking (ratio<=1 disables; sidechain_bus=-1 = self).
+extern fn set_bus_compressor(bus_id: i64, thresh_db: f32, ratio: f32, sidechain_bus: i64) -> bool = "k_audio_set_bus_compressor";
 
 // Offline only: fill an even-length slice with stereo f32 output, advancing
 // by len(out)/2 frames. Empty is valid. Samples are clipped to [-1, 1].

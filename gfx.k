@@ -323,6 +323,43 @@ struct PassDesc {
     depth_value: f32 = 1.0,
 }
 
+struct ComputeTexTarget {
+    tex: Texture = Texture { 0 },
+    mip: i32 = 0,
+    layer: i32 = 0,
+    cycle: bool = false,
+}
+
+struct FrameStats {
+    draw_calls: i64 = 0,
+    indirect_draws: i64 = 0,
+    compute_dispatches: i64 = 0,
+    render_passes: i64 = 0,
+    bytes_uploaded: i64 = 0,
+}
+
+// GPU indirect command layouts matching SDL_GPU / Vulkan / Metal / D3D12.
+struct IndirectDrawCmd {
+    num_vertices: u32 = 0,
+    num_instances: u32 = 0,
+    first_vertex: u32 = 0,
+    first_instance: u32 = 0,
+}
+
+struct IndexedIndirectDrawCmd {
+    num_indices: u32 = 0,
+    num_instances: u32 = 0,
+    first_index: u32 = 0,
+    vertex_offset: i32 = 0,
+    first_instance: u32 = 0,
+}
+
+struct IndirectDispatchCmd {
+    groupcount_x: u32 = 0,
+    groupcount_y: u32 = 0,
+    groupcount_z: u32 = 0,
+}
+
 // --- device, window and frames -----------------------------------------------
 
 // Whether the gfx layer is linked in. A compiler without it refuses to run
@@ -448,6 +485,16 @@ extern fn frame_count() -> i64 = "k_gfx_frame_count";
 // How many times gfx has been opened in this process: handles made before it
 // last changed were released by close().
 extern fn open_count() -> i64 = "k_gfx_open_count";
+extern fn get_stats_into(out: FrameStats&) = "k_gfx_get_stats";
+fn frame_stats() -> FrameStats {
+    var s = FrameStats {};
+    get_stats_into(s);
+    s
+}
+extern fn reset_stats() = "k_gfx_reset_stats";
+extern fn ticks_us() -> i64 = "k_gfx_ticks_us";
+extern fn push_debug_group(name: const u8[:]) = "k_gfx_push_debug_group";
+extern fn pop_debug_group() = "k_gfx_pop_debug_group";
 
 // --- input -------------------------------------------------------------------
 
@@ -618,6 +665,8 @@ fn index_buffer(data: const u8[:]) -> Buffer { buffer(BUFFER_INDEX, data.len, da
 extern fn update_buffer(b: Buffer, offset: i64, data: const u8[:]) -> bool = "k_gfx_update_buffer";
 fn update_buffer(b: Buffer, data: const u8[:]) -> bool { update_buffer(b, 0, data) }
 extern fn read_buffer_into(b: Buffer, offset: i64, out: u8[:]) -> bool = "k_gfx_read_buffer";
+extern fn copy_buffer(src: Buffer, src_offset: i64, dst: Buffer,
+                      dst_offset: i64, size: i64) -> bool = "k_gfx_copy_buffer";
 extern fn buffer_size(b: Buffer) -> i64 = "k_gfx_buffer_size";
 extern fn release(b: Buffer) = "k_gfx_release_buffer";
 
@@ -714,6 +763,17 @@ fn save_png(t: Texture, path: const u8[:]) -> bool {
     ok
 }
 fn screenshot(path: const u8[:]) -> bool { save_png(screen(), path) }
+// Hardware GPU texture blit (between passes).
+extern fn blit_texture(src: Texture, src_region: const Region&,
+                       dst: Texture, dst_region: const Region&,
+                       filter: i64) -> bool = "k_gfx_blit_texture";
+fn blit(src: Texture, dst: Texture, filter: i64 = 1) -> bool {
+    let whole = Region {};
+    blit_texture(src, whole, dst, whole, filter)
+}
+// Hardware GPU-to-GPU sub-region texture copy (same format; supports 2D/Array/3D/Cube/BC7/ASTC).
+extern fn copy_texture(src: Texture, src_region: const Region&,
+                       dst: Texture, dst_region: const Region&) -> bool = "k_gfx_copy_texture";
 // Fills mips 1 and up from mip 0. Not inside a pass.
 extern fn generate_mips(t: Texture) = "k_gfx_generate_mips";
 // Whether this device can make a 2D texture of `format` with `usage`. Ask
@@ -812,6 +872,9 @@ extern fn draw_indexed(indices: i64, instances: i64, first_index: i64,
                        vertex_offset: i64, first_instance: i64) = "k_gfx_draw_indexed";
 fn draw_indexed(indices: i64) { draw_indexed(indices, 1, 0, 0, 0) }
 fn draw_indexed_instanced(indices: i64, instances: i64) { draw_indexed(indices, instances, 0, 0, 0) }
+// GPU-Driven indirect drawing (buffer created with BUFFER_INDIRECT; 16B / 20B commands).
+extern fn draw_indirect(b: Buffer, offset: i64, draw_count: i64) = "k_gfx_draw_indirect";
+extern fn draw_indexed_indirect(b: Buffer, offset: i64, draw_count: i64) = "k_gfx_draw_indexed_indirect";
 
 // --- compute -------------------------------------------------------------------
 
@@ -819,6 +882,8 @@ fn draw_indexed_instanced(indices: i64, instances: i64) { draw_indexed(indices, 
 // read-write storage resources, in binding order.
 extern fn begin_compute(rw_buffers: const Buffer[:],
                         rw_textures: const Texture[:]) -> bool = "k_gfx_begin_compute";
+extern fn begin_compute_targets(rw_buffers: const Buffer[:],
+                                rw_textures: const ComputeTexTarget[:]) -> bool = "k_gfx_begin_compute_targets";
 fn begin_compute(rw_buffers: const Buffer[:]) -> bool {
     let none: Texture[>..] = [];
     begin_compute(rw_buffers, none)
@@ -827,6 +892,7 @@ extern fn end_compute() = "k_gfx_end_compute";
 extern fn bind(p: ComputePipeline) = "k_gfx_bind_compute_pipeline";
 // Runs x * y * z workgroups of the shader's local size.
 extern fn dispatch(x: i64, y: i64, z: i64) = "k_gfx_dispatch";
+extern fn dispatch_indirect(b: Buffer, offset: i64) = "k_gfx_dispatch_indirect";
 
 // --- matrices ------------------------------------------------------------------
 

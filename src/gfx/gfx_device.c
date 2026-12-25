@@ -1123,8 +1123,26 @@ uint8_t k_gfx_frame(void) {
     uint64_t now = SDL_GetTicksNS();
     gfx.delta = (double)(now - gfx.last_ns) / 1e9;
     gfx.last_ns = now;
+    gfx.last_stats = gfx.cur_stats;
+    SDL_zero(gfx.cur_stats);
     gfx.frames++;
     return !gfx.quit;
+}
+
+void k_gfx_get_stats(k_gfx_frame_stats *out) {
+    if (!out) return;
+    if (gfx.cur_stats.draw_calls || gfx.cur_stats.indirect_draws ||
+        gfx.cur_stats.compute_dispatches || gfx.cur_stats.render_passes ||
+        gfx.cur_stats.bytes_uploaded) {
+        *out = gfx.cur_stats;
+    } else {
+        *out = gfx.last_stats;
+    }
+}
+
+void k_gfx_reset_stats(void) {
+    SDL_zero(gfx.cur_stats);
+    SDL_zero(gfx.last_stats);
 }
 
 double k_gfx_time(void) {
@@ -1415,4 +1433,24 @@ uint8_t k_gfx_set_clipboard(k_gfx_bytes text) {
     bool ok = SDL_SetClipboardText(copy);
     SDL_free(copy);
     return ok || gfx_sdl_fail("set_clipboard");
+}
+
+int64_t k_gfx_ticks_us(void) {
+    return (int64_t)(SDL_GetTicksNS() / 1000u);
+}
+
+void k_gfx_push_debug_group(k_gfx_bytes name) {
+    if (!gfx.dev) return;
+    SDL_GPUCommandBuffer *cb = gfx_cmd();
+    if (!cb) return;
+    char buf[128];
+    int64_t n = name.len < 0 ? 0 : (name.len > 127 ? 127 : name.len);
+    if (name.data && n > 0) memcpy(buf, name.data, (size_t)n);
+    buf[n] = '\0';
+    SDL_PushGPUDebugGroup(cb, buf);
+}
+
+void k_gfx_pop_debug_group(void) {
+    if (!gfx.dev || !gfx.cmd) return;
+    SDL_PopGPUDebugGroup(gfx.cmd);
 }

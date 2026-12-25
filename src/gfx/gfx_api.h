@@ -111,6 +111,22 @@ typedef struct {
     float depth_value;
 } k_gfx_pass_desc;
 
+typedef struct {
+    k_gfx_texture tex;
+    int32_t mip, layer;
+    uint8_t cycle;
+} k_gfx_compute_tex_target;
+
+typedef struct { k_gfx_compute_tex_target *data; int64_t len; } k_gfx_compute_tex_target_slice;
+
+typedef struct {
+    int64_t draw_calls;
+    int64_t indirect_draws;
+    int64_t compute_dispatches;
+    int64_t render_passes;
+    int64_t bytes_uploaded;
+} k_gfx_frame_stats;
+
 #pragma pack(pop)
 
 #define K_GFX_API(X) \
@@ -146,6 +162,11 @@ typedef struct {
     X(double, k_gfx_delta_time, (void)) \
     X(int64_t, k_gfx_frame_count, (void)) \
     X(int64_t, k_gfx_open_count, (void)) \
+    X(void, k_gfx_get_stats, (k_gfx_frame_stats *out)) \
+    X(void, k_gfx_reset_stats, (void)) \
+    X(int64_t, k_gfx_ticks_us, (void)) \
+    X(void, k_gfx_push_debug_group, (k_gfx_bytes name)) \
+    X(void, k_gfx_pop_debug_group, (void)) \
     /* Input. */ \
     X(uint8_t, k_gfx_key_down, (k_gfx_bytes name)) \
     X(uint8_t, k_gfx_key_pressed, (k_gfx_bytes name)) \
@@ -186,6 +207,7 @@ typedef struct {
     X(k_gfx_buffer, k_gfx_create_buffer, (int64_t usage, int64_t size, k_gfx_bytes data)) \
     X(uint8_t, k_gfx_update_buffer, (k_gfx_buffer b, int64_t offset, k_gfx_bytes data)) \
     X(uint8_t, k_gfx_read_buffer, (k_gfx_buffer b, int64_t offset, k_gfx_bytes out)) \
+    X(uint8_t, k_gfx_copy_buffer, (k_gfx_buffer src, int64_t src_offset, k_gfx_buffer dst, int64_t dst_offset, int64_t size)) \
     X(int64_t, k_gfx_buffer_size, (k_gfx_buffer b)) \
     X(void, k_gfx_release_buffer, (k_gfx_buffer b)) \
     /* Textures and samplers. */ \
@@ -194,6 +216,8 @@ typedef struct {
     X(uint8_t, k_gfx_update_texture, (k_gfx_texture t, const k_gfx_region *region, k_gfx_bytes data)) \
     X(uint8_t, k_gfx_read_texture, (k_gfx_texture t, const k_gfx_region *region, k_gfx_bytes out)) \
     X(uint8_t, k_gfx_save_png, (k_gfx_texture t, k_gfx_bytes path)) \
+    X(uint8_t, k_gfx_blit_texture, (k_gfx_texture src, const k_gfx_region *src_region, k_gfx_texture dst, const k_gfx_region *dst_region, int64_t filter)) \
+    X(uint8_t, k_gfx_copy_texture, (k_gfx_texture src, const k_gfx_region *src_region, k_gfx_texture dst, const k_gfx_region *dst_region)) \
     X(void, k_gfx_generate_mips, (k_gfx_texture t)) \
     X(uint8_t, k_gfx_texture_info, (k_gfx_texture t, k_gfx_texture_desc *out)) \
     X(void, k_gfx_release_texture, (k_gfx_texture t)) \
@@ -219,11 +243,15 @@ typedef struct {
     X(void, k_gfx_scissor, (int64_t x, int64_t y, int64_t w, int64_t h)) \
     X(void, k_gfx_draw, (int64_t vertices, int64_t instances, int64_t first_vertex, int64_t first_instance)) \
     X(void, k_gfx_draw_indexed, (int64_t indices, int64_t instances, int64_t first_index, int64_t vertex_offset, int64_t first_instance)) \
+    X(void, k_gfx_draw_indirect, (k_gfx_buffer b, int64_t offset, int64_t draw_count)) \
+    X(void, k_gfx_draw_indexed_indirect, (k_gfx_buffer b, int64_t offset, int64_t draw_count)) \
     /* Compute. */ \
     X(uint8_t, k_gfx_begin_compute, (k_gfx_buffer_slice rw_buffers, k_gfx_texture_slice rw_textures)) \
+    X(uint8_t, k_gfx_begin_compute_targets, (k_gfx_buffer_slice rw_buffers, k_gfx_compute_tex_target_slice rw_textures)) \
     X(void, k_gfx_end_compute, (void)) \
     X(void, k_gfx_bind_compute_pipeline, (k_gfx_compute_pipeline p)) \
-    X(void, k_gfx_dispatch, (int64_t x, int64_t y, int64_t z))
+    X(void, k_gfx_dispatch, (int64_t x, int64_t y, int64_t z)) \
+    X(void, k_gfx_dispatch_indirect, (k_gfx_buffer b, int64_t offset))
 
 #define K_GFX_PROTO(ret, name, params) ret name params;
 K_GFX_API(K_GFX_PROTO)

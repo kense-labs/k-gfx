@@ -99,7 +99,7 @@ typedef struct {
     SDL_GPUGraphicsPipeline *p;
 } gfx_variant;
 
-#define GFX_MAX_VARIANTS 8
+#define GFX_MAX_VARIANTS 16
 
 typedef struct {
     gfx_shader *vs, *fs;
@@ -198,6 +198,7 @@ typedef struct {
     uint64_t start_ns, last_ns;
     double delta;
     int64_t frames;
+    k_gfx_frame_stats cur_stats, last_stats;
     /* WAIT_WHEN_IDLE: frame() presents only after GPU work since the last one,
        or while expose counts down (the window was exposed, restored or resized,
        or a drawn frame got no image); otherwise it waits for an event. While

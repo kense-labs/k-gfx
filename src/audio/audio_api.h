@@ -15,8 +15,9 @@ typedef struct { uint64_t id; } k_audio_voice;
 #pragma pack(pop)
 
 #define K_AUDIO_CONSTANTS(X) \
-    X(i32, MAX_SOUNDS, 256) \
-    X(i32, MAX_VOICES, 64)
+    X(i32, MAX_SOUNDS, 512) \
+    X(i32, MAX_VOICES, 128) \
+    X(i32, MAX_BUSES, 8)
 #define K_AUDIO_CONST(type, name, value) enum { K_AUDIO_##name = value };
 K_AUDIO_CONSTANTS(K_AUDIO_CONST)
 #undef K_AUDIO_CONST
@@ -33,6 +34,11 @@ K_AUDIO_CONSTANTS(K_AUDIO_CONST)
     X(void, k_audio_stop, (k_audio_voice voice)) \
     X(void, k_audio_stop_all, (void)) \
     X(uint8_t, k_audio_set_voice, (k_audio_voice voice, float volume, float pan, float pitch)) \
+    X(uint8_t, k_audio_set_voice_filter, (k_audio_voice voice, float cutoff_hz)) \
+    X(uint8_t, k_audio_set_voice_bus, (k_audio_voice voice, int64_t bus_id, float reverb_send)) \
+    X(uint8_t, k_audio_set_voice_hrtf, (k_audio_voice voice, float azimuth_rad, float elevation_rad, float distance_m)) \
+    X(uint8_t, k_audio_set_bus_reverb, (int64_t bus_id, float wet, float room_size, float damping)) \
+    X(uint8_t, k_audio_set_bus_compressor, (int64_t bus_id, float thresh_db, float ratio, int64_t sidechain_bus)) \
     X(uint8_t, k_audio_render, (k_audio_f32_slice out)) \
     X(double, k_audio_voice_position, (k_audio_voice voice)) \
     X(uint8_t, k_audio_seek, (k_audio_voice voice, double seconds))

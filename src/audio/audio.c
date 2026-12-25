@@ -11,6 +11,31 @@
 
 #define AUDIO_SOUNDS K_AUDIO_MAX_SOUNDS
 #define AUDIO_VOICES K_AUDIO_MAX_VOICES
+#define AUDIO_BUSES  K_AUDIO_MAX_BUSES
+#define AUDIO_HRTF_RING 64
+
+static const int AUDIO_COMB_LEN_L[4] = { 1116, 1188, 1277, 1356 };
+static const int AUDIO_COMB_LEN_R[4] = { 1139, 1211, 1300, 1379 };
+static const int AUDIO_AP_LEN_L[2]   = { 556, 441 };
+static const int AUDIO_AP_LEN_R[2]   = { 579, 464 };
+
+typedef struct {
+    float wet, room, damp;
+    float comb_l[4][1384];
+    float comb_r[4][1384];
+    float comb_st_l[4], comb_st_r[4];
+    int   comb_idx_l[4], comb_idx_r[4];
+    float ap_l[2][584];
+    float ap_r[2][584];
+    int   ap_idx_l[2], ap_idx_r[2];
+    /* Real-time compressor / sidechain ducking state */
+    float comp_thresh_lin;
+    float comp_ratio;
+    int   comp_sidechain;
+    float comp_env;
+    float comp_gain;
+    float peak_env;
+} audio_bus_dsp;
 
 typedef struct {
     uint64_t id;
@@ -24,6 +49,22 @@ typedef struct {
     audio_sound *sound;
     double position;
     float volume, pan, pitch;
+    /* 2nd-order Butterworth RBJ Biquad low-pass filter (Direct Form II Transposed) */
+    float lp_cutoff_hz;
+    float b0, b1, b2, a1, a2;
+    float z1_l, z2_l, z1_r, z2_r;
+    /* Bus routing + reverb send */
+    int   bus_id;
+    float reverb_send;
+    /* Real-time binaural ITD/ILD + head-shadow HRTF */
+    bool  hrtf_enabled;
+    int   hrtf_delay_l, hrtf_delay_r;
+    float hrtf_gain_l, hrtf_gain_r;
+    float hrtf_shadow_alpha;
+    float hrtf_shadow_l, hrtf_shadow_r;
+    float hrtf_ring_l[AUDIO_HRTF_RING];
+    float hrtf_ring_r[AUDIO_HRTF_RING];
+    int   hrtf_wpos;
     bool loop;
 } audio_voice;
 
@@ -33,6 +74,7 @@ static struct {
     SDL_AudioStream *stream;
     audio_sound sounds[AUDIO_SOUNDS];
     audio_voice voices[AUDIO_VOICES];
+    audio_bus_dsp buses[AUDIO_BUSES];
     char error[1024];
     /* For what the listener hears now: when the last callback ran, how many
        frames it mixed, and the device's buffer, all mixed ahead of the ear. */
@@ -95,16 +137,38 @@ static audio_voice *audio_find_voice(k_audio_voice handle) {
     return NULL;
 }
 
-/* Called under the stream lock, or synchronously in offline mode. */
+/* Called under the stream lock, or synchronously in offline mode.
+   Zero heap allocation. Processes up to 256 stereo frames per call. */
 static void audio_mix(float *out, int64_t frames) {
+    float bus_dry[AUDIO_BUSES][512];
+    float bus_rev[AUDIO_BUSES][512];
+    bool  bus_active[AUDIO_BUSES];
+    bool  bus_has_rev[AUDIO_BUSES];
+    memset(bus_active, 0, sizeof bus_active);
+    memset(bus_has_rev, 0, sizeof bus_has_rev);
     memset(out, 0, (size_t)frames * 2 * sizeof(float));
+
     for (int v = 0; v < AUDIO_VOICES; ++v) {
         audio_voice *voice = &audio.voices[v];
         if (!voice->id) continue;
         audio_sound *sound = voice->sound;
+        int bidx = (voice->bus_id >= 0 && voice->bus_id < AUDIO_BUSES) ? voice->bus_id : 0;
+        if (!bus_active[bidx]) {
+            memset(bus_dry[bidx], 0, (size_t)frames * 2 * sizeof(float));
+            bus_active[bidx] = true;
+        }
+        bool send_rev = (voice->reverb_send > 0.001f && audio.buses[bidx].wet > 0.001f);
+        if (send_rev && !bus_has_rev[bidx]) {
+            memset(bus_rev[bidx], 0, (size_t)frames * 2 * sizeof(float));
+            bus_has_rev[bidx] = true;
+        }
         double step = (double)sound->rate / audio.rate * voice->pitch;
-        float left = voice->volume * (voice->pan > 0 ? 1 - voice->pan : 1);
-        float right = voice->volume * (voice->pan < 0 ? 1 + voice->pan : 1);
+        float left  = voice->hrtf_enabled ? (voice->volume * voice->hrtf_gain_l)
+                                          : (voice->volume * (voice->pan > 0 ? 1.0f - voice->pan : 1.0f));
+        float right = voice->hrtf_enabled ? (voice->volume * voice->hrtf_gain_r)
+                                          : (voice->volume * (voice->pan < 0 ? 1.0f + voice->pan : 1.0f));
+        float *bdry = bus_dry[bidx];
+        float *brev = bus_rev[bidx];
         for (int64_t f = 0; f < frames; ++f) {
             int64_t a = (int64_t)voice->position;
             int64_t b = a + 1;
@@ -115,8 +179,48 @@ static void audio_mix(float *out, int64_t frames) {
             float l1 = sound->samples[b * channels];
             float r0 = sound->samples[a * channels + channels - 1];
             float r1 = sound->samples[b * channels + channels - 1];
-            out[f * 2] += (l0 + (l1 - l0) * fraction) * left;
-            out[f * 2 + 1] += (r0 + (r1 - r0) * fraction) * right;
+            float sl = (l0 + (l1 - l0) * fraction) * left;
+            float sr = (r0 + (r1 - r0) * fraction) * right;
+
+            /* 2nd-order Butterworth RBJ Biquad low-pass filter */
+            if (voice->lp_cutoff_hz > 0.0f) {
+                float yl = voice->b0 * sl + voice->z1_l;
+                voice->z1_l = voice->b1 * sl - voice->a1 * yl + voice->z2_l;
+                voice->z2_l = voice->b2 * sl - voice->a2 * yl;
+                sl = yl;
+                float yr = voice->b0 * sr + voice->z1_r;
+                voice->z1_r = voice->b1 * sr - voice->a1 * yr + voice->z2_r;
+                voice->z2_r = voice->b2 * sr - voice->a2 * yr;
+                sr = yr;
+            }
+
+            /* Real-time binaural ITD delay line + contralateral head-shadow damping */
+            if (voice->hrtf_enabled) {
+                int wp = voice->hrtf_wpos;
+                voice->hrtf_ring_l[wp] = sl;
+                voice->hrtf_ring_r[wp] = sr;
+                int rl = (wp - voice->hrtf_delay_l) & (AUDIO_HRTF_RING - 1);
+                int rr = (wp - voice->hrtf_delay_r) & (AUDIO_HRTF_RING - 1);
+                sl = voice->hrtf_ring_l[rl];
+                sr = voice->hrtf_ring_r[rr];
+                if (voice->hrtf_delay_l > 0) {
+                    voice->hrtf_shadow_l += voice->hrtf_shadow_alpha * (sl - voice->hrtf_shadow_l);
+                    sl = voice->hrtf_shadow_l;
+                }
+                if (voice->hrtf_delay_r > 0) {
+                    voice->hrtf_shadow_r += voice->hrtf_shadow_alpha * (sr - voice->hrtf_shadow_r);
+                    sr = voice->hrtf_shadow_r;
+                }
+                voice->hrtf_wpos = (wp + 1) & (AUDIO_HRTF_RING - 1);
+            }
+
+            bdry[f * 2]     += sl;
+            bdry[f * 2 + 1] += sr;
+            if (send_rev) {
+                brev[f * 2]     += sl * voice->reverb_send;
+                brev[f * 2 + 1] += sr * voice->reverb_send;
+            }
+
             voice->position += step;
             if (voice->position >= sound->frames) {
                 if (voice->loop) voice->position = fmod(voice->position, (double)sound->frames);
@@ -124,9 +228,105 @@ static void audio_mix(float *out, int64_t frames) {
             }
         }
     }
+
+    /* Update per-bus peak envelopes first (enables cross-bus sidechain ducking in any order!) */
+    for (int b = 0; b < AUDIO_BUSES; ++b) {
+        float pk = 0.0f;
+        if (bus_active[b]) {
+            for (int64_t i = 0; i < frames * 2; ++i) {
+                float a = fabsf(bus_dry[b][i]);
+                if (a > pk) pk = a;
+            }
+        }
+        float prev = audio.buses[b].peak_env;
+        audio.buses[b].peak_env = pk > prev ? (prev + 0.65f * (pk - prev)) : (prev * 0.88f);
+    }
+
+    /* Per-bus real-time stereo Freeverb + compressor/sidechain -> sum into master out[] */
+    for (int b = 0; b < AUDIO_BUSES; ++b) {
+        audio_bus_dsp *bd = &audio.buses[b];
+        bool run_rev = (bd->wet > 0.001f);
+        if (!bus_active[b] && !run_rev) continue;
+        if (!bus_active[b]) memset(bus_dry[b], 0, (size_t)frames * 2 * sizeof(float));
+        if (!bus_has_rev[b] && run_rev) {
+            /* If no explicit reverb_send was set on voices, feed bus dry signal into bus reverb */
+            memcpy(bus_rev[b], bus_dry[b], (size_t)frames * 2 * sizeof(float));
+        }
+
+        if (run_rev) {
+            float fb = 0.50f + bd->room * 0.44f;
+            float d1 = bd->damp;
+            float d2 = 1.0f - d1;
+            float wet = bd->wet;
+            float dry = 1.0f - wet * 0.35f;
+            for (int64_t f = 0; f < frames; ++f) {
+                float in_m = (bus_rev[b][f * 2] + bus_rev[b][f * 2 + 1]) * 0.25f;
+                float rl = 0.0f, rr = 0.0f;
+                for (int c = 0; c < 4; ++c) {
+                    int il = bd->comb_idx_l[c];
+                    float ol = bd->comb_l[c][il];
+                    bd->comb_st_l[c] = ol * d2 + bd->comb_st_l[c] * d1;
+                    bd->comb_l[c][il] = in_m + bd->comb_st_l[c] * fb;
+                    bd->comb_idx_l[c] = (il + 1) % AUDIO_COMB_LEN_L[c];
+                    rl += ol;
+
+                    int ir = bd->comb_idx_r[c];
+                    float or_ = bd->comb_r[c][ir];
+                    bd->comb_st_r[c] = or_ * d2 + bd->comb_st_r[c] * d1;
+                    bd->comb_r[c][ir] = in_m + bd->comb_st_r[c] * fb;
+                    bd->comb_idx_r[c] = (ir + 1) % AUDIO_COMB_LEN_R[c];
+                    rr += or_;
+                }
+                for (int a = 0; a < 2; ++a) {
+                    int il = bd->ap_idx_l[a];
+                    float bl = bd->ap_l[a][il];
+                    float yl = -rl + bl;
+                    bd->ap_l[a][il] = rl + bl * 0.5f;
+                    bd->ap_idx_l[a] = (il + 1) % AUDIO_AP_LEN_L[a];
+                    rl = yl;
+
+                    int ir = bd->ap_idx_r[a];
+                    float br = bd->ap_r[a][ir];
+                    float yr = -rr + br;
+                    bd->ap_r[a][ir] = rr + br * 0.5f;
+                    bd->ap_idx_r[a] = (ir + 1) % AUDIO_AP_LEN_R[a];
+                    rr = yr;
+                }
+                bus_dry[b][f * 2]     = bus_dry[b][f * 2] * dry + rl * wet;
+                bus_dry[b][f * 2 + 1] = bus_dry[b][f * 2 + 1] * dry + rr * wet;
+            }
+        }
+
+        if (bd->comp_ratio > 1.001f) {
+            int sc = (bd->comp_sidechain >= 0 && bd->comp_sidechain < AUDIO_BUSES) ? bd->comp_sidechain : b;
+            float sc_lvl = audio.buses[sc].peak_env;
+            float target_g = 1.0f;
+            if (sc_lvl > bd->comp_thresh_lin && bd->comp_thresh_lin > 0.0001f) {
+                float over_db = 20.0f * log10f(sc_lvl / bd->comp_thresh_lin);
+                float red_db = over_db * (1.0f - 1.0f / bd->comp_ratio);
+                target_g = powf(10.0f, -red_db / 20.0f);
+            }
+            float g = bd->comp_gain > 0.0f ? bd->comp_gain : 1.0f;
+            for (int64_t f = 0; f < frames; ++f) {
+                g += (target_g < g ? 0.08f : 0.004f) * (target_g - g);
+                bus_dry[b][f * 2]     *= g;
+                bus_dry[b][f * 2 + 1] *= g;
+            }
+            bd->comp_gain = g;
+        }
+
+        for (int64_t i = 0; i < frames * 2; ++i) out[i] += bus_dry[b][i];
+    }
+
+    /* Soft-knee brickwall limiter: exact unity linear in [-0.85, +0.85], smooth tanh
+       saturation above 0.85 so overlapping explosions never digitally hard-clip. */
     for (int64_t i = 0; i < frames * 2; ++i) {
-        if (out[i] > 1) out[i] = 1;
-        if (out[i] < -1) out[i] = -1;
+        float x = out[i];
+        float ax = fabsf(x);
+        if (ax > 0.85f) {
+            float y = 0.85f + 0.15f * tanhf((ax - 0.85f) / 0.15f);
+            out[i] = x < 0.0f ? -y : y;
+        }
     }
 }
 
@@ -200,6 +400,7 @@ void k_audio_close(void) {
     for (int i = 0; i < AUDIO_SOUNDS; ++i) free(audio.sounds[i].samples);
     memset(audio.sounds, 0, sizeof audio.sounds);
     memset(audio.voices, 0, sizeof audio.voices);
+    memset(audio.buses, 0, sizeof audio.buses);
     audio.open = false;
 }
 
@@ -226,7 +427,7 @@ k_audio_sound k_audio_create_sound(k_audio_f32_slice samples, int64_t sample_rat
         audio_sound *slot = NULL;
         for (int i = 0; i < AUDIO_SOUNDS; ++i)
             if (!audio.sounds[i].id) { slot = &audio.sounds[i]; break; }
-        if (!slot) audio_fail("all 256 sound slots are in use");
+        if (!slot) audio_fail("all 512 sound slots are in use");
         else {
             // Only the main thread adds sounds; this slot stays free unlocked.
             audio_unlock();
@@ -287,11 +488,22 @@ k_audio_voice k_audio_play(k_audio_sound sound, float volume, float pan,
         audio_voice *slot = NULL;
         for (int i = 0; i < AUDIO_VOICES; ++i)
             if (!audio.voices[i].id) { slot = &audio.voices[i]; break; }
-        if (!slot) audio_fail("all 64 voice slots are playing");
+        if (!slot) audio_fail("all 128 voice slots are playing");
         else {
             result.id = audio_id();
-            if (result.id)
-                *slot = (audio_voice){ result.id, source, 0, volume, pan, pitch, loop != 0 };
+            if (result.id) {
+                memset(slot, 0, sizeof *slot);
+                slot->id = result.id;
+                slot->sound = source;
+                slot->volume = volume;
+                slot->pan = pan;
+                slot->pitch = pitch;
+                slot->b0 = 1.0f;
+                slot->hrtf_gain_l = 1.0f;
+                slot->hrtf_gain_r = 1.0f;
+                slot->hrtf_shadow_alpha = 1.0f;
+                slot->loop = loop != 0;
+            }
         }
     }
     audio_unlock();
@@ -327,6 +539,147 @@ uint8_t k_audio_set_voice(k_audio_voice voice, float volume, float pan, float pi
         slot->volume = volume;
         slot->pan = pan;
         slot->pitch = pitch;
+        ok = true;
+    }
+    audio_unlock();
+    return ok;
+}
+
+/* Real-time per-voice 2nd-order Butterworth RBJ Biquad low-pass filter for wall occlusion
+   and distance air absorption (cutoff_hz <= 0 disables filtering). */
+uint8_t k_audio_set_voice_filter(k_audio_voice voice, float cutoff_hz) {
+    audio_lock();
+    audio_voice *slot = audio_find_voice(voice);
+    bool ok = false;
+    if (!slot) audio_fail("voice is no longer playing");
+    else if (!(cutoff_hz >= 0.0f && cutoff_hz <= 24000.0f)) {
+        audio_fail("cutoff_hz must be finite and within 0..24000 Hz");
+    } else {
+        if (cutoff_hz <= 0.0f) {
+            slot->lp_cutoff_hz = 0.0f;
+            slot->b0 = 1.0f; slot->b1 = 0.0f; slot->b2 = 0.0f;
+            slot->a1 = 0.0f; slot->a2 = 0.0f;
+        } else {
+            float sr = (float)(audio.rate > 0 ? audio.rate : 48000);
+            float nyq = sr * 0.45f;
+            float fc = cutoff_hz < 40.0f ? 40.0f : (cutoff_hz > nyq ? nyq : cutoff_hz);
+            float w0 = 6.2831853f * fc / sr;
+            float cw = cosf(w0);
+            float sw = sinf(w0);
+            float alpha = sw / (2.0f * 0.70710678f);
+            float a0_inv = 1.0f / (1.0f + alpha);
+            slot->lp_cutoff_hz = fc;
+            slot->b0 = ((1.0f - cw) * 0.5f) * a0_inv;
+            slot->b1 = (1.0f - cw) * a0_inv;
+            slot->b2 = slot->b0;
+            slot->a1 = (-2.0f * cw) * a0_inv;
+            slot->a2 = (1.0f - alpha) * a0_inv;
+        }
+        ok = true;
+    }
+    audio_unlock();
+    return ok;
+}
+
+uint8_t k_audio_set_voice_bus(k_audio_voice voice, int64_t bus_id, float reverb_send) {
+    audio_lock();
+    audio_voice *slot = audio_find_voice(voice);
+    bool ok = false;
+    if (!slot) audio_fail("voice is no longer playing");
+    else if (bus_id < 0 || bus_id >= AUDIO_BUSES) audio_fail("bus_id must be 0..7");
+    else if (!(reverb_send >= 0.0f && reverb_send <= 1.0f)) audio_fail("reverb_send must be 0..1");
+    else {
+        slot->bus_id = (int)bus_id;
+        slot->reverb_send = reverb_send;
+        ok = true;
+    }
+    audio_unlock();
+    return ok;
+}
+
+uint8_t k_audio_set_voice_hrtf(k_audio_voice voice, float azimuth_rad,
+                               float elevation_rad, float distance_m) {
+    audio_lock();
+    audio_voice *slot = audio_find_voice(voice);
+    bool ok = false;
+    if (!slot) audio_fail("voice is no longer playing");
+    else if (!(azimuth_rad >= -6.3f && azimuth_rad <= 6.3f &&
+               elevation_rad >= -3.2f && elevation_rad <= 3.2f &&
+               distance_m >= 0.0f && distance_m <= 100000.0f)) {
+        audio_fail("invalid HRTF coordinates");
+    } else if (distance_m <= 0.0f) {
+        slot->hrtf_enabled = false;
+        ok = true;
+    } else {
+        /* Woodworth spherical-head ITD + contralateral ILD + head-shadow damping */
+        float az_s = sinf(azimuth_rad);
+        float elev_c = cosf(elevation_rad);
+        float eff_az = az_s * elev_c;
+        float abs_az = fabsf(eff_az);
+        float sr = (float)(audio.rate > 0 ? audio.rate : 48000);
+        float itd_sec = (0.0875f / 343.0f) * (abs_az + fabsf(asinf(abs_az > 1.0f ? 1.0f : abs_az)));
+        if (itd_sec > 0.00065f) itd_sec = 0.00065f;
+        int itd_samp = (int)(itd_sec * sr + 0.5f);
+        if (itd_samp > AUDIO_HRTF_RING - 2) itd_samp = AUDIO_HRTF_RING - 2;
+        float far_gain = 1.0f - 0.42f * abs_az;
+        float near_gain = 1.0f + 0.08f * abs_az;
+        if (eff_az >= 0.0f) {
+            /* Source on right: left ear delayed & shadowed */
+            slot->hrtf_delay_l = itd_samp;
+            slot->hrtf_delay_r = 0;
+            slot->hrtf_gain_l = far_gain;
+            slot->hrtf_gain_r = near_gain;
+        } else {
+            /* Source on left: right ear delayed & shadowed */
+            slot->hrtf_delay_l = 0;
+            slot->hrtf_delay_r = itd_samp;
+            slot->hrtf_gain_l = near_gain;
+            slot->hrtf_gain_r = far_gain;
+        }
+        /* Contralateral head-shadow low-pass alpha */
+        float sh_fc = 2400.0f + (1.0f - abs_az) * 14000.0f;
+        float dt = 1.0f / sr;
+        float rc = 1.0f / (6.2831853f * sh_fc);
+        slot->hrtf_shadow_alpha = dt / (rc + dt);
+        slot->hrtf_enabled = true;
+        ok = true;
+    }
+    audio_unlock();
+    return ok;
+}
+
+uint8_t k_audio_set_bus_reverb(int64_t bus_id, float wet, float room_size, float damping) {
+    audio_lock();
+    bool ok = false;
+    if (!audio.open) audio_fail("audio is not open");
+    else if (bus_id < 0 || bus_id >= AUDIO_BUSES) audio_fail("bus_id must be 0..7");
+    else if (!(wet >= 0.0f && wet <= 1.0f && room_size >= 0.0f && room_size <= 1.0f &&
+               damping >= 0.0f && damping <= 1.0f)) {
+        audio_fail("reverb wet/room_size/damping must be 0..1");
+    } else {
+        audio.buses[bus_id].wet = wet;
+        audio.buses[bus_id].room = room_size;
+        audio.buses[bus_id].damp = damping;
+        ok = true;
+    }
+    audio_unlock();
+    return ok;
+}
+
+uint8_t k_audio_set_bus_compressor(int64_t bus_id, float thresh_db, float ratio,
+                                   int64_t sidechain_bus) {
+    audio_lock();
+    bool ok = false;
+    if (!audio.open) audio_fail("audio is not open");
+    else if (bus_id < 0 || bus_id >= AUDIO_BUSES) audio_fail("bus_id must be 0..7");
+    else if (sidechain_bus < -1 || sidechain_bus >= AUDIO_BUSES) audio_fail("sidechain_bus must be -1..7");
+    else if (!(thresh_db >= -60.0f && thresh_db <= 0.0f && ratio >= 1.0f && ratio <= 20.0f)) {
+        audio_fail("compressor thresh_db must be -60..0 and ratio 1..20");
+    } else {
+        audio.buses[bus_id].comp_thresh_lin = powf(10.0f, thresh_db / 20.0f);
+        audio.buses[bus_id].comp_ratio = ratio;
+        audio.buses[bus_id].comp_sidechain = (int)sidechain_bus;
+        if (audio.buses[bus_id].comp_gain <= 0.0f) audio.buses[bus_id].comp_gain = 1.0f;
         ok = true;
     }
     audio_unlock();
