@@ -195,6 +195,12 @@ typedef struct {
     X(void, k_gfx_get_stats, (k_gfx_frame_stats *out)) \
     X(void, k_gfx_reset_stats, (void)) \
     X(void, k_gfx_get_caps, (k_gfx_device_caps *out)) \
+    X(int32_t, k_gfx_backend_kind, (void)) \
+    X(uint8_t, k_gfx_native_operation_supported, (int32_t operation)) \
+    X(int32_t, k_gfx_native_queue_submit, (int32_t queue, int64_t wait_serial, int64_t signal_serial)) \
+    X(int32_t, k_gfx_native_fence_wait, (int32_t queue, int64_t serial)) \
+    X(uint32_t, k_gfx_native_heap_create, (int64_t size, int64_t alignment)) \
+    X(uint32_t, k_gfx_native_descriptor_table_create, (int32_t capacity)) \
     X(uint8_t, k_gfx_swapchain_is_hdr, (void)) \
     X(uint8_t, k_gfx_begin_copy_batch, (void)) \
     X(void, k_gfx_end_copy_batch, (void)) \
@@ -344,10 +350,29 @@ K_GFX_API(K_GFX_PROTO)
     X(i32, SHADER_FMT_DXBC, 2) \
     X(i32, SHADER_FMT_DXIL, 4) \
     X(i32, SHADER_FMT_MSL, 8) \
-    X(i32, ARTIFACT_MAGIC, 826820179) \
-    X(i32, ARTIFACT_VERSION, 1) \
-    X(i32, PSO_ARTIFACT_MAGIC, 827282256) \
-    X(i32, PSO_ARTIFACT_VERSION, 1) \
+    X(i32, ARTIFACT_MAGIC, 843597139) \
+    X(i32, ARTIFACT_VERSION, 2) \
+    X(i32, ARTIFACT_V1_MAGIC, 826820179) \
+    X(i32, ARTIFACT_V1_VERSION, 1) \
+    X(i32, PSO_ARTIFACT_MAGIC, 844059728) \
+    X(i32, PSO_ARTIFACT_VERSION, 2) \
+    X(i32, PSO_ARTIFACT_V1_MAGIC, 827282256) \
+    X(i32, PSO_ARTIFACT_V1_VERSION, 1) \
+    X(i32, ARTIFACT_MANIFEST_MAGIC, 1296126534) \
+    X(i32, ARTIFACT_MANIFEST_VERSION, 2) \
+    X(i32, BACKEND_SDL_GPU, 0) \
+    X(i32, BACKEND_METAL, 1) \
+    X(i32, BACKEND_D3D12, 2) \
+    X(i32, BACKEND_VULKAN, 3) \
+    X(i32, QUEUE_GRAPHICS, 0) \
+    X(i32, QUEUE_COMPUTE, 1) \
+    X(i32, QUEUE_COPY, 2) \
+    X(i32, RHI_UNSUPPORTED, -1) \
+    X(i32, RHI_INVALID, -2) \
+    X(i32, NATIVE_OP_QUEUE_SUBMIT, 1) \
+    X(i32, NATIVE_OP_FENCE_WAIT, 2) \
+    X(i32, NATIVE_OP_HEAP_ALIAS, 3) \
+    X(i32, NATIVE_OP_BINDLESS_TABLE, 4) \
     /* Buffer usage, SDL_GPUBufferUsageFlags. */ \
     X(i32, BUFFER_VERTEX, 1) \
     X(i32, BUFFER_INDEX, 2) \

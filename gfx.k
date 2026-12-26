@@ -364,6 +364,95 @@ struct DeviceCaps {
     has_ray_query: bool = false,
 }
 
+// Native RHI contract. The SDL fallback can construct the device and report
+// unsupported operations without exposing a fake queue or resource alias.
+let BACKEND_SDL_GPU: i32 = 0;
+let BACKEND_METAL: i32 = 1;
+let BACKEND_D3D12: i32 = 2;
+let BACKEND_VULKAN: i32 = 3;
+let QUEUE_GRAPHICS: i32 = 0;
+let QUEUE_COMPUTE: i32 = 1;
+let QUEUE_COPY: i32 = 2;
+let RHI_UNSUPPORTED: i32 = -1;
+let RHI_INVALID: i32 = -2;
+let NATIVE_OP_QUEUE_SUBMIT: i32 = 1;
+let NATIVE_OP_FENCE_WAIT: i32 = 2;
+let NATIVE_OP_HEAP_ALIAS: i32 = 3;
+let NATIVE_OP_BINDLESS_TABLE: i32 = 4;
+
+struct QueueSerial {
+    queue: i32 = QUEUE_GRAPHICS,
+    value: i64 = 0,
+}
+
+struct NativeFence {
+    id: u32 = 0,
+    serial: QueueSerial = QueueSerial {},
+    signaled: bool = false,
+}
+
+struct NativeHeap {
+    id: u32 = 0,
+    size: i64 = 0,
+    alignment: i64 = 0,
+    aliasing: bool = false,
+}
+
+struct NativeDescriptorTable {
+    id: u32 = 0,
+    capacity: i32 = 0,
+    generation: i32 = 0,
+    bindless: bool = false,
+}
+
+struct NativeRhiDevice {
+    backend: i32 = BACKEND_SDL_GPU,
+    caps: DeviceCaps = DeviceCaps {},
+    graphics_serial: i64 = 0,
+    compute_serial: i64 = 0,
+    copy_serial: i64 = 0,
+}
+
+fn native_rhi_device(caps: DeviceCaps, backend: i32) -> NativeRhiDevice {
+    NativeRhiDevice { backend: backend, caps: caps }
+}
+
+fn native_queue_available(device: const NativeRhiDevice&, queue: i32) -> bool {
+    if queue == QUEUE_GRAPHICS { return true; }
+    if queue == QUEUE_COMPUTE { return device.caps.has_async_compute; }
+    if queue == QUEUE_COPY { return device.caps.has_async_compute; }
+    false
+}
+
+fn native_submit_allowed(device: const NativeRhiDevice&, queue: i32,
+                         wait_serial: i64, signal_serial: i64) -> bool {
+    native_queue_available(device, queue) && wait_serial >= 0 && signal_serial > wait_serial
+}
+
+fn native_heap_allowed(device: const NativeRhiDevice&, size: i64, alignment: i64) -> bool {
+    device.caps.has_heap_aliasing && size > 0 && alignment > 0
+}
+
+fn native_descriptor_allowed(device: const NativeRhiDevice&, capacity: i32) -> bool {
+    device.caps.has_bindless && capacity > 0
+}
+
+fn native_rhi_fallback(caps: DeviceCaps) -> NativeRhiDevice {
+    // SDL_GPU is intentionally represented as one graphics queue. Keeping all
+    // advanced bits false makes unsupported paths fail before backend calls.
+    NativeRhiDevice {
+        backend: BACKEND_SDL_GPU,
+        caps: DeviceCaps {
+            has_async_compute: false,
+            has_heap_aliasing: false,
+            has_bindless: false,
+            has_mesh_shader: false,
+            has_ray_query: false,
+            ..caps
+        },
+    }
+}
+
 struct BytecodeDesc {
     format: i32 = 0,
     num_samplers: i32 = 0,
@@ -380,10 +469,29 @@ struct BytecodeDesc {
 // Cooked Shader Artifact metadata. The bytecode remains in the compiler's
 // blob or platform cache, while this bounded record is used to reject stale,
 // truncated, or mismatched artifacts before a pipeline is warmed.
-let ARTIFACT_MAGIC: i32 = 826820179; // 0x31484653, "SFH1"
-let ARTIFACT_VERSION: i32 = 1;
-let PSO_ARTIFACT_MAGIC: i32 = 827282256; // 0x314F5350, "PSO1"
-let PSO_ARTIFACT_VERSION: i32 = 1;
+let ARTIFACT_MAGIC: i32 = 843597139; // 0x32484653, "SFH2"
+let ARTIFACT_VERSION: i32 = 2;
+let ARTIFACT_V1_MAGIC: i32 = 826820179; // 0x31484653, "SFH1"
+let ARTIFACT_V1_VERSION: i32 = 1;
+let PSO_ARTIFACT_MAGIC: i32 = 844059728; // 0x324F5350, "PSO2"
+let PSO_ARTIFACT_VERSION: i32 = 2;
+let PSO_ARTIFACT_V1_MAGIC: i32 = 827282256; // 0x314F5350, "PSO1"
+let PSO_ARTIFACT_V1_VERSION: i32 = 1;
+
+// A bounded 256-bit content identity. K keeps this value as eight u32 words so
+// the artifact and PSO contract stays ABI-independent and does not require a
+// third-party hashing package.
+struct ArtifactDigest256 {
+    word0: u32 = 0,
+    word1: u32 = 0,
+    word2: u32 = 0,
+    word3: u32 = 0,
+    word4: u32 = 0,
+    word5: u32 = 0,
+    word6: u32 = 0,
+    word7: u32 = 0,
+}
+
 struct ShaderArtifact {
     magic: i32 = ARTIFACT_MAGIC,
     version: i32 = ARTIFACT_VERSION,
@@ -401,6 +509,104 @@ struct ShaderArtifact {
     local_x: i32 = 1,
     local_y: i32 = 1,
     local_z: i32 = 1,
+    // v2 cache identity. byte_hash remains for source compatibility with the
+    // v1 slice, while v2 requires the full non-zero byte_digest.
+    byte_digest: ArtifactDigest256 = ArtifactDigest256 {},
+}
+
+fn sha256_rotr(x: u32, n: u32) -> u32 {
+    (x >> n) | (x << (32 - n))
+}
+
+fn sha256_compress(chunk: const u8[64], h: u32[8]&) {
+    let k: u32[64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5,
+        0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
+        0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc,
+        0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
+        0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3,
+        0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5,
+        0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+        0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    var w: u32[64] = [0; 64];
+    for i in 16 {
+        let j = i * 4;
+        w[i] = ((chunk[j] as u32) << 24) | ((chunk[j + 1] as u32) << 16) |
+               ((chunk[j + 2] as u32) << 8) | (chunk[j + 3] as u32);
+    }
+    for i in 16..64 {
+        let x = w[i - 15];
+        let y = w[i - 2];
+        let s0 = sha256_rotr(x, 7) ^ sha256_rotr(x, 18) ^ (x >> 3);
+        let s1 = sha256_rotr(y, 17) ^ sha256_rotr(y, 19) ^ (y >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    var a = h[0]; var b = h[1]; var c = h[2]; var d = h[3];
+    var e = h[4]; var f = h[5]; var g = h[6]; var hh = h[7];
+    for i in 64 {
+        let s1 = sha256_rotr(e, 6) ^ sha256_rotr(e, 11) ^ sha256_rotr(e, 25);
+        let ch = (e & f) ^ ((~e) & g);
+        let temp1 = hh + s1 + ch + k[i] + w[i];
+        let s0 = sha256_rotr(a, 2) ^ sha256_rotr(a, 13) ^ sha256_rotr(a, 22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let temp2 = s0 + maj;
+        hh = g; g = f; f = e; e = d + temp1;
+        d = c; c = b; b = a; a = temp1 + temp2;
+    }
+    h[0] += a; h[1] += b; h[2] += c; h[3] += d;
+    h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+}
+
+fn artifact_digest256(bytes: const u8[:]) -> ArtifactDigest256 {
+    let initial: u32[8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    var h = initial;
+    var offset: i64 = 0;
+    var chunk: u8[64] = [0; 64];
+    while offset + 64 <= bytes.len {
+        for i in 64 { chunk[i] = bytes[offset + i]; }
+        sha256_compress(chunk, h);
+        offset += 64;
+    }
+    for i in 64 { chunk[i] = 0; }
+    let remain = bytes.len - offset;
+    for i in remain { chunk[i] = bytes[offset + i]; }
+    chunk[remain] = 0x80;
+    let bit_len = bytes.len * 8;
+    if remain >= 56 {
+        sha256_compress(chunk, h);
+        for i in 64 { chunk[i] = 0; }
+    }
+    chunk[56] = ((bit_len >> 56) as u8); chunk[57] = ((bit_len >> 48) as u8);
+    chunk[58] = ((bit_len >> 40) as u8); chunk[59] = ((bit_len >> 32) as u8);
+    chunk[60] = ((bit_len >> 24) as u8); chunk[61] = ((bit_len >> 16) as u8);
+    chunk[62] = ((bit_len >> 8) as u8); chunk[63] = (bit_len as u8);
+    sha256_compress(chunk, h);
+    ArtifactDigest256 {
+        word0: h[0], word1: h[1], word2: h[2], word3: h[3],
+        word4: h[4], word5: h[5], word6: h[6], word7: h[7],
+    }
+}
+
+fn artifact_digest_equal(a: ArtifactDigest256, b: ArtifactDigest256) -> bool {
+    a.word0 == b.word0 && a.word1 == b.word1 && a.word2 == b.word2 && a.word3 == b.word3 &&
+    a.word4 == b.word4 && a.word5 == b.word5 && a.word6 == b.word6 && a.word7 == b.word7
+}
+
+fn artifact_digest_nonzero(d: ArtifactDigest256) -> bool {
+    d.word0 != 0 || d.word1 != 0 || d.word2 != 0 || d.word3 != 0 ||
+    d.word4 != 0 || d.word5 != 0 || d.word6 != 0 || d.word7 != 0
 }
 
 fn artifact_hash(bytes: const u8[:]) -> u64 {
@@ -410,11 +616,16 @@ fn artifact_hash(bytes: const u8[:]) -> u64 {
 }
 
 fn artifact_valid(a: const ShaderArtifact&, bytes: const u8[:]) -> bool {
-    if a.magic != ARTIFACT_MAGIC || a.version != ARTIFACT_VERSION { return false; }
+    let v2 = a.magic == ARTIFACT_MAGIC && a.version == ARTIFACT_VERSION;
+    let v1 = a.magic == ARTIFACT_V1_MAGIC && a.version == ARTIFACT_V1_VERSION;
+    if !v1 && !v2 { return false; }
     if a.format != SHADER_FMT_SPIRV && a.format != SHADER_FMT_DXBC &&
        a.format != SHADER_FMT_DXIL && a.format != SHADER_FMT_MSL { return false; }
     if a.stage != VERTEX && a.stage != FRAGMENT && a.stage != COMPUTE { return false; }
     if a.byte_len <= 0 || a.byte_len != bytes.len || a.byte_hash != artifact_hash(bytes) { return false; }
+    let digest = artifact_digest256(bytes);
+    if v2 && (!artifact_digest_nonzero(a.byte_digest) ||
+              !artifact_digest_equal(a.byte_digest, digest)) { return false; }
     if a.local_x <= 0 || a.local_y <= 0 || a.local_z <= 0 { return false; }
     return a.num_samplers >= 0 && a.num_storage_tex_ro >= 0 && a.num_storage_tex_rw >= 0 &&
            a.num_storage_buf_ro >= 0 && a.num_storage_buf_rw >= 0 && a.num_uniform_bufs >= 0;
@@ -434,14 +645,194 @@ struct PsoArtifact {
     color_formats: i32[4] = [0; 4],
     depth_format: i32 = 0,
     samples: i32 = 1,
+    vertex_digest: ArtifactDigest256 = ArtifactDigest256 {},
+    fragment_digest: ArtifactDigest256 = ArtifactDigest256 {},
 }
 
 fn pso_artifact_valid(p: const PsoArtifact&) -> bool {
-    if p.magic != PSO_ARTIFACT_MAGIC || p.version != PSO_ARTIFACT_VERSION { return false; }
+    let v2 = p.magic == PSO_ARTIFACT_MAGIC && p.version == PSO_ARTIFACT_VERSION;
+    let v1 = p.magic == PSO_ARTIFACT_V1_MAGIC && p.version == PSO_ARTIFACT_V1_VERSION;
+    if !v1 && !v2 { return false; }
     if p.vertex_hash == 0 || p.fragment_hash == 0 || p.color_count < 0 || p.color_count > 4 { return false; }
     if p.samples != 1 && p.samples != 2 && p.samples != 4 && p.samples != 8 { return false; }
     for i in p.color_count { if p.color_formats[i] <= 0 { return false; } }
+    if v2 && (p.vertex_digest.word0 != 0 || p.vertex_digest.word1 != 0 ||
+        p.vertex_digest.word2 != 0 || p.vertex_digest.word3 != 0 ||
+        p.vertex_digest.word4 != 0 || p.vertex_digest.word5 != 0 ||
+        p.vertex_digest.word6 != 0 || p.vertex_digest.word7 != 0) &&
+       (p.vertex_digest.word0 == 0 || p.vertex_digest.word1 == 0 ||
+        p.vertex_digest.word2 == 0 || p.vertex_digest.word3 == 0 ||
+        p.vertex_digest.word4 == 0 || p.vertex_digest.word5 == 0 ||
+        p.vertex_digest.word6 == 0 || p.vertex_digest.word7 == 0) { return false; }
+    if v2 && (p.fragment_digest.word0 != 0 || p.fragment_digest.word1 != 0 ||
+        p.fragment_digest.word2 != 0 || p.fragment_digest.word3 != 0 ||
+        p.fragment_digest.word4 != 0 || p.fragment_digest.word5 != 0 ||
+        p.fragment_digest.word6 != 0 || p.fragment_digest.word7 != 0) &&
+       (p.fragment_digest.word0 == 0 || p.fragment_digest.word1 == 0 ||
+        p.fragment_digest.word2 == 0 || p.fragment_digest.word3 == 0 ||
+        p.fragment_digest.word4 == 0 || p.fragment_digest.word5 == 0 ||
+        p.fragment_digest.word6 == 0 || p.fragment_digest.word7 == 0) { return false; }
     true
+}
+
+// Versioned manifest records are validated before a backend call. Disk I/O is
+// deliberately owned by kx_cook and the application layer, while k-gfx owns
+// the bounded record contract shared by Metal, D3D12, Vulkan and SDL fallback.
+let ARTIFACT_MANIFEST_MAGIC: i32 = 1296126534; // "KAM2"
+let ARTIFACT_MANIFEST_VERSION: i32 = 2;
+struct ArtifactManifestHeader {
+    magic: i32 = ARTIFACT_MANIFEST_MAGIC,
+    version: i32 = ARTIFACT_MANIFEST_VERSION,
+    backend: i32 = 0,
+    device_hash: u64 = 0,
+    compiler_hash: u64 = 0,
+    record_count: i32 = 0,
+    body_digest: ArtifactDigest256 = ArtifactDigest256 {},
+}
+
+struct ArtifactManifestRecord {
+    kind: i32 = 0, // 1 shader, 2 PSO
+    stage: i32 = COMPUTE,
+    format: i32 = 0,
+    byte_len: i64 = 0,
+    byte_digest: ArtifactDigest256 = ArtifactDigest256 {},
+    entry_hash: u64 = 0,
+    resource_layout_hash: u64 = 0,
+    target_hash: u64 = 0,
+}
+
+fn artifact_manifest_header_valid(h: const ArtifactManifestHeader&, max_records: i32) -> bool {
+    h.magic == ARTIFACT_MANIFEST_MAGIC && h.version == ARTIFACT_MANIFEST_VERSION &&
+    h.backend >= 0 && h.backend <= 3 && h.device_hash != 0 && h.compiler_hash != 0 &&
+    h.record_count >= 0 && h.record_count <= max_records
+}
+
+fn artifact_manifest_record_valid(r: const ArtifactManifestRecord&) -> bool {
+    if r.kind != 1 && r.kind != 2 { return false; }
+    if r.stage != VERTEX && r.stage != FRAGMENT && r.stage != COMPUTE { return false; }
+    if r.format != SHADER_FMT_SPIRV && r.format != SHADER_FMT_DXBC &&
+       r.format != SHADER_FMT_DXIL && r.format != SHADER_FMT_MSL { return false; }
+    if r.byte_len <= 0 || r.byte_digest.word0 == 0 || r.byte_digest.word1 == 0 ||
+       r.byte_digest.word2 == 0 || r.byte_digest.word3 == 0 ||
+       r.byte_digest.word4 == 0 || r.byte_digest.word5 == 0 ||
+       r.byte_digest.word6 == 0 || r.byte_digest.word7 == 0 { return false; }
+    r.entry_hash != 0 && r.resource_layout_hash != 0 && r.target_hash != 0
+}
+
+fn artifact_manifest_valid(h: const ArtifactManifestHeader,
+                           records: const ArtifactManifestRecord[:]) -> bool {
+    if !artifact_manifest_header_valid(h, records.len as i32) || h.record_count != records.len { return false; }
+    for r in records { if !artifact_manifest_record_valid(r) { return false; } }
+    h.body_digest.word0 != 0 && h.body_digest.word1 != 0 &&
+    h.body_digest.word2 != 0 && h.body_digest.word3 != 0 &&
+    h.body_digest.word4 != 0 && h.body_digest.word5 != 0 &&
+    h.body_digest.word6 != 0 && h.body_digest.word7 != 0
+}
+
+let ARTIFACT_MANIFEST_HEADER_BYTES: i64 = 72;
+let ARTIFACT_MANIFEST_RECORD_BYTES: i64 = 80;
+
+fn manifest_push_u32(out: u8[>..]&, value: u32) {
+    out.push((value >> 24) as u8); out.push((value >> 16) as u8);
+    out.push((value >> 8) as u8); out.push(value as u8);
+}
+
+fn manifest_push_u64(out: u8[>..]&, value: u64) {
+    out.push((value >> 56) as u8); out.push((value >> 48) as u8);
+    out.push((value >> 40) as u8); out.push((value >> 32) as u8);
+    out.push((value >> 24) as u8); out.push((value >> 16) as u8);
+    out.push((value >> 8) as u8); out.push(value as u8);
+}
+
+fn manifest_read_u32(bytes: const u8[:], offset: i64) -> u32 {
+    ((bytes[offset] as u32) << 24) | ((bytes[offset + 1] as u32) << 16) |
+    ((bytes[offset + 2] as u32) << 8) | (bytes[offset + 3] as u32)
+}
+
+fn manifest_read_u64(bytes: const u8[:], offset: i64) -> u64 {
+    ((bytes[offset] as u64) << 56) | ((bytes[offset + 1] as u64) << 48) |
+    ((bytes[offset + 2] as u64) << 40) | ((bytes[offset + 3] as u64) << 32) |
+    ((bytes[offset + 4] as u64) << 24) | ((bytes[offset + 5] as u64) << 16) |
+    ((bytes[offset + 6] as u64) << 8) | (bytes[offset + 7] as u64)
+}
+
+fn artifact_manifest_encode_header(h: const ArtifactManifestHeader, out: u8[>..]&) -> bool {
+    if !artifact_manifest_header_valid(h, 1_000_000) { return false; }
+    manifest_push_u32(out, h.magic as u32); manifest_push_u32(out, h.version as u32);
+    manifest_push_u32(out, h.backend as u32); manifest_push_u32(out, 0);
+    manifest_push_u64(out, h.device_hash); manifest_push_u64(out, h.compiler_hash);
+    manifest_push_u32(out, h.record_count as u32); manifest_push_u32(out, 0);
+    manifest_push_u32(out, h.body_digest.word0); manifest_push_u32(out, h.body_digest.word1);
+    manifest_push_u32(out, h.body_digest.word2); manifest_push_u32(out, h.body_digest.word3);
+    manifest_push_u32(out, h.body_digest.word4); manifest_push_u32(out, h.body_digest.word5);
+    manifest_push_u32(out, h.body_digest.word6); manifest_push_u32(out, h.body_digest.word7);
+    out.len == ARTIFACT_MANIFEST_HEADER_BYTES
+}
+
+fn artifact_manifest_decode_header(bytes: const u8[:], out: ArtifactManifestHeader&) -> bool {
+    if bytes.len < ARTIFACT_MANIFEST_HEADER_BYTES { return false; }
+    out.magic = manifest_read_u32(bytes, 0) as i32;
+    out.version = manifest_read_u32(bytes, 4) as i32;
+    out.backend = manifest_read_u32(bytes, 8) as i32;
+    out.device_hash = manifest_read_u64(bytes, 16);
+    out.compiler_hash = manifest_read_u64(bytes, 24);
+    out.record_count = manifest_read_u32(bytes, 32) as i32;
+    out.body_digest = ArtifactDigest256 {
+        word0: manifest_read_u32(bytes, 40), word1: manifest_read_u32(bytes, 44),
+        word2: manifest_read_u32(bytes, 48), word3: manifest_read_u32(bytes, 52),
+        word4: manifest_read_u32(bytes, 56), word5: manifest_read_u32(bytes, 60),
+        word6: manifest_read_u32(bytes, 64), word7: manifest_read_u32(bytes, 68),
+    };
+    artifact_manifest_header_valid(out, 1_000_000)
+}
+
+fn artifact_manifest_encode_record(r: const ArtifactManifestRecord, out: u8[>..]&) -> bool {
+    if !artifact_manifest_record_valid(r) { return false; }
+    manifest_push_u32(out, r.kind as u32); manifest_push_u32(out, r.stage as u32);
+    manifest_push_u32(out, r.format as u32); manifest_push_u32(out, 0);
+    manifest_push_u64(out, r.byte_len as u64);
+    manifest_push_u32(out, r.byte_digest.word0); manifest_push_u32(out, r.byte_digest.word1);
+    manifest_push_u32(out, r.byte_digest.word2); manifest_push_u32(out, r.byte_digest.word3);
+    manifest_push_u32(out, r.byte_digest.word4); manifest_push_u32(out, r.byte_digest.word5);
+    manifest_push_u32(out, r.byte_digest.word6); manifest_push_u32(out, r.byte_digest.word7);
+    manifest_push_u64(out, r.entry_hash); manifest_push_u64(out, r.resource_layout_hash);
+    manifest_push_u64(out, r.target_hash);
+    out.len == ARTIFACT_MANIFEST_RECORD_BYTES
+}
+
+fn artifact_manifest_decode_record(bytes: const u8[:], out: ArtifactManifestRecord&) -> bool {
+    if bytes.len < ARTIFACT_MANIFEST_RECORD_BYTES { return false; }
+    out.kind = manifest_read_u32(bytes, 0) as i32;
+    out.stage = manifest_read_u32(bytes, 4) as i32;
+    out.format = manifest_read_u32(bytes, 8) as i32;
+    out.byte_len = manifest_read_u64(bytes, 16) as i64;
+    out.byte_digest = ArtifactDigest256 {
+        word0: manifest_read_u32(bytes, 24), word1: manifest_read_u32(bytes, 28),
+        word2: manifest_read_u32(bytes, 32), word3: manifest_read_u32(bytes, 36),
+        word4: manifest_read_u32(bytes, 40), word5: manifest_read_u32(bytes, 44),
+        word6: manifest_read_u32(bytes, 48), word7: manifest_read_u32(bytes, 52),
+    };
+    out.entry_hash = manifest_read_u64(bytes, 56);
+    out.resource_layout_hash = manifest_read_u64(bytes, 64);
+    out.target_hash = manifest_read_u64(bytes, 72);
+    artifact_manifest_record_valid(out)
+}
+
+// The footer digest covers the canonical record bytes. Callers can reject a
+// reordered, truncated or edited record list before submitting it to a native
+// backend.
+fn artifact_manifest_body_digest(records: const ArtifactManifestRecord[:]) -> ArtifactDigest256 {
+    var body: u8[>..] = [];
+    for r in records {
+        if !artifact_manifest_encode_record(r, body) { return ArtifactDigest256 {}; }
+    }
+    artifact_digest256(body[..])
+}
+
+fn artifact_manifest_integrity_valid(h: const ArtifactManifestHeader,
+                                     records: const ArtifactManifestRecord[:]) -> bool {
+    artifact_manifest_valid(h, records) &&
+    artifact_digest_equal(h.body_digest, artifact_manifest_body_digest(records))
 }
 
 // GPU indirect command layouts matching SDL_GPU / Vulkan / Metal / D3D12.
@@ -603,6 +994,41 @@ fn caps() -> DeviceCaps {
     var c = DeviceCaps {};
     get_caps_into(c);
     c
+}
+// The current package backend is SDL_GPU. Native adapters must return their
+// own backend kind only after operations and capability probes are real.
+extern fn backend_kind() -> i32 = "k_gfx_backend_kind";
+extern fn native_operation_supported_raw(operation: i32) -> bool = "k_gfx_native_operation_supported";
+extern fn native_queue_submit_raw(queue: i32, wait_serial: i64, signal_serial: i64) -> i32 = "k_gfx_native_queue_submit";
+extern fn native_fence_wait_raw(queue: i32, serial: i64) -> i32 = "k_gfx_native_fence_wait";
+extern fn native_heap_create_raw(size: i64, alignment: i64) -> u32 = "k_gfx_native_heap_create";
+extern fn native_descriptor_table_create_raw(capacity: i32) -> u32 = "k_gfx_native_descriptor_table_create";
+fn native_operation_supported(operation: i32) -> bool {
+    if operation < NATIVE_OP_QUEUE_SUBMIT || operation > NATIVE_OP_BINDLESS_TABLE { return false; }
+    native_operation_supported_raw(operation)
+}
+fn native_queue_submit(device: const NativeRhiDevice&, queue: i32,
+                       wait_serial: i64, signal_serial: i64) -> i32 {
+    if !native_submit_allowed(device, queue, wait_serial, signal_serial) { return RHI_UNSUPPORTED; }
+    if !native_operation_supported(NATIVE_OP_QUEUE_SUBMIT) { return RHI_UNSUPPORTED; }
+    native_queue_submit_raw(queue, wait_serial, signal_serial)
+}
+fn native_fence_wait(device: const NativeRhiDevice&, queue: i32, serial: i64) -> i32 {
+    if !native_queue_available(device, queue) || serial < 0 { return RHI_INVALID; }
+    if !native_operation_supported(NATIVE_OP_FENCE_WAIT) { return RHI_UNSUPPORTED; }
+    native_fence_wait_raw(queue, serial)
+}
+fn native_heap_create(device: const NativeRhiDevice&, size: i64, alignment: i64) -> NativeHeap {
+    if !native_heap_allowed(device, size, alignment) || !native_operation_supported(NATIVE_OP_HEAP_ALIAS) {
+        return NativeHeap {};
+    }
+    NativeHeap { id: native_heap_create_raw(size, alignment), size: size, alignment: alignment, aliasing: true }
+}
+fn native_descriptor_table_create(device: const NativeRhiDevice&, capacity: i32) -> NativeDescriptorTable {
+    if !native_descriptor_allowed(device, capacity) || !native_operation_supported(NATIVE_OP_BINDLESS_TABLE) {
+        return NativeDescriptorTable {};
+    }
+    NativeDescriptorTable { id: native_descriptor_table_create_raw(capacity), capacity: capacity, generation: 1, bindless: true }
 }
 extern fn swapchain_is_hdr() -> bool = "k_gfx_swapchain_is_hdr";
 extern fn begin_copy_batch() -> bool = "k_gfx_begin_copy_batch";
@@ -964,7 +1390,13 @@ fn pipeline_from_pso_artifact(vs: const u8[:], fs: const u8[:],
                               pso: PsoArtifact, pass: PassDesc,
                               desc: PipelineDesc) -> Pipeline {
     if !pso_artifact_valid(pso) || pso.vertex_hash != vs_artifact.byte_hash ||
-       pso.fragment_hash != fs_artifact.byte_hash {
+       pso.fragment_hash != fs_artifact.byte_hash ||
+       ((pso.vertex_digest.word0 != 0 || pso.vertex_digest.word1 != 0 ||
+         pso.vertex_digest.word2 != 0 || pso.vertex_digest.word3 != 0) &&
+        !artifact_digest_equal(pso.vertex_digest, artifact_digest256(vs))) ||
+       ((pso.fragment_digest.word0 != 0 || pso.fragment_digest.word1 != 0 ||
+         pso.fragment_digest.word2 != 0 || pso.fragment_digest.word3 != 0) &&
+        !artifact_digest_equal(pso.fragment_digest, artifact_digest256(fs))) {
         return Pipeline { id: 0 }
     }
     var ncolor = 0;

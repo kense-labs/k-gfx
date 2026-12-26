@@ -1193,6 +1193,41 @@ void k_gfx_get_caps(k_gfx_device_caps *out) {
     out->has_ray_query = 0;
 }
 
+/* The portable package is currently backed by SDL_GPU. Returning an explicit
+   backend identity lets KX keep native capability decisions fail-closed and
+   makes telemetry distinguish the fallback from future native adapters. */
+int32_t k_gfx_backend_kind(void) {
+    return 0; /* BACKEND_SDL_GPU */
+}
+
+/* Native operations are deliberately separate from SDL_GPU's managed queue.
+   Returning unsupported here prevents callers from treating a logical SDL
+   resource or queue as a native fence, heap, or descriptor table. */
+uint8_t k_gfx_native_operation_supported(int32_t operation) {
+    (void)operation;
+    return 0;
+}
+
+int32_t k_gfx_native_queue_submit(int32_t queue, int64_t wait_serial, int64_t signal_serial) {
+    (void)queue; (void)wait_serial; (void)signal_serial;
+    return -1; /* RHI_UNSUPPORTED */
+}
+
+int32_t k_gfx_native_fence_wait(int32_t queue, int64_t serial) {
+    (void)queue; (void)serial;
+    return -1; /* RHI_UNSUPPORTED */
+}
+
+uint32_t k_gfx_native_heap_create(int64_t size, int64_t alignment) {
+    (void)size; (void)alignment;
+    return 0;
+}
+
+uint32_t k_gfx_native_descriptor_table_create(int32_t capacity) {
+    (void)capacity;
+    return 0;
+}
+
 uint8_t k_gfx_swapchain_is_hdr(void) {
     return gfx.hdr10 ? 1 : 0;
 }

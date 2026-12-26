@@ -31,6 +31,11 @@ resources, descriptor indexing, mesh shaders, or ray queries. Those fields
 therefore remain false until a native backend integration supplies the query
 and the operation itself.
 
+The C boundary exposes operation probes and fail-closed entry points for queue
+submit, fence wait, heap creation and descriptor-table creation. SDL returns
+unsupported or a zero handle for these calls. A backend may enable a capability
+only after its probe and operation both succeed.
+
 ## Artifact and PSO cache format
 
 The v2 cache is a versioned binary file with the following records.
@@ -53,8 +58,9 @@ The live SDL fallback now has the first artifact and PSO path needed by the
 cook pipeline.
 
 - `ShaderArtifact` carries a versioned magic, stage, format, entry hash,
-  byte length, byte digest, reflected resource counts, and compute local size.
-- `artifact_valid` rejects a stale version, unsupported format, wrong stage,
+  byte length, SHA-256 `ArtifactDigest256`, reflected resource counts, and
+  compute local size.
+- `artifact_valid` accepts the v1 reader format and emits v2 records, while rejecting stale versions outside those two formats, unsupported format, wrong stage,
   truncated bytes, digest mismatch, invalid workgroup size, or negative
   resource counts before a backend call.
 - `pipeline_from_artifacts` and `compute_from_artifact` validate cooked
@@ -68,10 +74,10 @@ cook pipeline.
 
 This slice deliberately keeps the SDL fallback as the source of truth. Native
 Metal, D3D12, and Vulkan queue, heap, and descriptor operations remain gated
-by capability bits until their backend implementations are available. The
-first slice uses a bounded 64-bit FNV-1a content digest in K. The planned
-256-bit cook digest and atomic disk manifest publication remain a follow-up
-before the full v2 exit condition.
+by capability bits until their backend implementations are available. The K
+package now provides the pure-K SHA-256 digest, bounded manifest header/record
+codec and canonical body-digest verification. Atomic file publication and runtime manifest discovery remain
+owned by `kx_cook` and the KX application layer.
 
 ## Native backend rollout
 

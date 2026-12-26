@@ -34,6 +34,18 @@ fail-closed. Native queue, heap aliasing, descriptor indexing, mesh shader and
 ray query capabilities stay disabled until their backend operations are
 implemented and verified on hardware.
 
+The v2 artifact contract also exposes a pure-K SHA-256 `ArtifactDigest256`,
+bounded version-2 manifest header and record encoding, footer-digest
+verification, and a
+`NativeRhiDevice` capability contract for queue serials, fences, heaps and
+descriptor tables. The SDL fallback constructs a single graphics queue and
+reports `backend_kind() == BACKEND_SDL_GPU`. It returns unsupported for async
+compute, heap aliasing, bindless, mesh shader and ray query operations.
+The C boundary also exposes explicit native operation probes, queue submit,
+fence wait, heap creation and descriptor-table creation. SDL returns
+`RHI_UNSUPPORTED` or a zero handle for each operation until a real backend
+implements and validates it.
+
 The three are blessed packages of K: a program imports them by name,
 
 ```klang
