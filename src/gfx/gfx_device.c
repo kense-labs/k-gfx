@@ -185,6 +185,7 @@ SDL_GPUCommandBuffer *gfx_cmd(void) {
 }
 
 bool gfx_submit(void) {
+    gfx_end_copy_batch_internal();
     if (!gfx.cmd) return true;
     SDL_GPUCommandBuffer *cb = gfx.cmd;
     gfx.cmd = NULL;
@@ -192,6 +193,7 @@ bool gfx_submit(void) {
 }
 
 bool gfx_finish(void) {
+    gfx_end_copy_batch_internal();
     /* An empty command buffer's fence still follows all earlier work on the
        queue, which is what waiting here is for. */
     SDL_GPUCommandBuffer *cb = gfx_cmd();
@@ -536,6 +538,7 @@ static bool gfx_start(bool windowed, k_gfx_bytes title, int64_t width, int64_t h
     gfx.gamepad_inited = SDL_InitSubSystem(SDL_INIT_GAMEPAD);
     if (flags & K_GFX_WINDOW_ONLY) return gfx_start_window_only(windowed, title, width, height, flags);
     SDL_GPUShaderFormat formats = SDL_GPU_SHADERFORMAT_SPIRV | SDL_GPU_SHADERFORMAT_MSL;
+    if (gfx_have_dxil()) formats |= SDL_GPU_SHADERFORMAT_DXIL;
     if (gfx_have_dxbc()) formats |= SDL_GPU_SHADERFORMAT_DXBC;
 #ifdef NDEBUG
     bool debug = (flags & K_GFX_DEBUG) != 0;
@@ -552,6 +555,8 @@ static bool gfx_start(bool windowed, k_gfx_bytes title, int64_t width, int64_t h
                            (formats & SDL_GPU_SHADERFORMAT_SPIRV) != 0);
     SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_MSL_BOOLEAN,
                            (formats & SDL_GPU_SHADERFORMAT_MSL) != 0);
+    SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_DXIL_BOOLEAN,
+                           (formats & SDL_GPU_SHADERFORMAT_DXIL) != 0);
     SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_DXBC_BOOLEAN,
                            (formats & SDL_GPU_SHADERFORMAT_DXBC) != 0);
     SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_DEBUGMODE_BOOLEAN, debug);
@@ -567,8 +572,9 @@ static bool gfx_start(bool windowed, k_gfx_bytes title, int64_t width, int64_t h
         k_gfx_close();
         return false;
     }
-    SDL_GPUShaderFormat have = SDL_GetGPUShaderFormats(gfx.dev);
+    SDL_GPUShaderFormat have = SDL_GetGPUShaderFormats(gfx.dev) & formats;
     gfx.format = (have & SDL_GPU_SHADERFORMAT_SPIRV) ? SDL_GPU_SHADERFORMAT_SPIRV
+               : (have & SDL_GPU_SHADERFORMAT_DXIL) ? SDL_GPU_SHADERFORMAT_DXIL
                : (have & SDL_GPU_SHADERFORMAT_DXBC) ? SDL_GPU_SHADERFORMAT_DXBC
                : SDL_GPU_SHADERFORMAT_MSL;
     int pw = (int)width, ph = (int)height;
@@ -588,6 +594,16 @@ static bool gfx_start(bool windowed, k_gfx_bytes title, int64_t width, int64_t h
             k_gfx_close();
             return false;
         }
+        const char *hdr_env = SDL_getenv("K_GFX_HDR10");
+        bool want_hdr = ((flags & K_GFX_HDR10) != 0) || (hdr_env && hdr_env[0] == '1');
+        SDL_GPUSwapchainComposition comp = SDL_GPU_SWAPCHAINCOMPOSITION_SDR;
+        if (want_hdr &&
+            SDL_WindowSupportsGPUSwapchainComposition(gfx.dev, gfx.window,
+                                                      SDL_GPU_SWAPCHAINCOMPOSITION_HDR10_ST2084)) {
+            comp = SDL_GPU_SWAPCHAINCOMPOSITION_HDR10_ST2084;
+            gfx.hdr10 = true;
+        }
+        SDL_GPUPresentMode chosen_mode = SDL_GPU_PRESENTMODE_VSYNC;
         if (flags & K_GFX_NO_VSYNC) {
             /* Immediate first: full screen, NVIDIA's Vulkan driver holds mailbox
                to the display's refresh. */
@@ -595,11 +611,13 @@ static bool gfx_start(bool windowed, k_gfx_bytes title, int64_t width, int64_t h
                                            SDL_GPU_PRESENTMODE_MAILBOX };
             for (int i = 0; i < 2; i++) {
                 if (SDL_WindowSupportsGPUPresentMode(gfx.dev, gfx.window, modes[i])) {
-                    SDL_SetGPUSwapchainParameters(gfx.dev, gfx.window,
-                                                  SDL_GPU_SWAPCHAINCOMPOSITION_SDR, modes[i]);
+                    chosen_mode = modes[i];
                     break;
                 }
             }
+        }
+        if ((flags & K_GFX_NO_VSYNC) || gfx.hdr10) {
+            SDL_SetGPUSwapchainParameters(gfx.dev, gfx.window, comp, chosen_mode);
         }
         SDL_GetWindowSizeInPixels(gfx.window, &pw, &ph);
         gfx_update_input_scale();
@@ -633,6 +651,7 @@ uint8_t k_gfx_open_headless(int64_t width, int64_t height, int64_t flags) {
 
 void k_gfx_close(void) {
     if (gfx.dev) {
+        gfx_end_copy_batch_internal();
         if (gfx.pass) SDL_EndGPURenderPass(gfx.pass);
         if (gfx.cpass) SDL_EndGPUComputePass(gfx.cpass);
         gfx.pass = NULL;
@@ -674,11 +693,14 @@ void k_gfx_close(void) {
     memcpy(error, gfx.error, sizeof error);
     int64_t misuse = gfx.misuse;
     void *d3dcompiler = gfx.d3dcompiler, *d3dcompile = gfx.d3dcompile;
+    void *dxcompiler_dll = gfx.dxcompiler_dll, *dxc_create_instance = gfx.dxc_create_instance;
     memset(&gfx, 0, sizeof gfx);
     memcpy(gfx.error, error, sizeof error);
     gfx.misuse = misuse;
     gfx.d3dcompiler = d3dcompiler;
     gfx.d3dcompile = d3dcompile;
+    gfx.dxcompiler_dll = dxcompiler_dll;
+    gfx.dxc_create_instance = dxc_create_instance;
 }
 
 int64_t k_gfx_driver(k_gfx_bytes out) {
@@ -1143,6 +1165,68 @@ void k_gfx_get_stats(k_gfx_frame_stats *out) {
 void k_gfx_reset_stats(void) {
     SDL_zero(gfx.cur_stats);
     SDL_zero(gfx.last_stats);
+    gfx.copy_passes = 0;
+}
+
+void k_gfx_get_caps(k_gfx_device_caps *out) {
+    if (!out) return;
+    SDL_zero(*out);
+    if (!gfx.dev) return;
+    out->has_dxil = (gfx.format == SDL_GPU_SHADERFORMAT_DXIL) ? 1 : 0;
+    out->has_hdr10 = gfx.hdr10 ? 1 : 0;
+    out->has_bc7 = SDL_GPUTextureSupportsFormat(gfx.dev, SDL_GPU_TEXTUREFORMAT_BC7_RGBA_UNORM,
+                                                SDL_GPU_TEXTURETYPE_2D, SDL_GPU_TEXTUREUSAGE_SAMPLER) ? 1 : 0;
+    out->has_astc = SDL_GPUTextureSupportsFormat(gfx.dev, SDL_GPU_TEXTUREFORMAT_ASTC_4x4_UNORM,
+                                                 SDL_GPU_TEXTURETYPE_2D, SDL_GPU_TEXTUREUSAGE_SAMPLER) ? 1 : 0;
+    out->has_indirect_draw = 1;
+    out->has_hw_rt = 0;
+    out->max_tex_array_layers = 2048;
+    out->max_compute_workgroup_x = 1024;
+    /* SDL_GPU v1 records work on one managed command queue and does not expose
+       native heap, descriptor, mesh, or ray-query operations. Keep these
+       capability bits fail-closed until a backend supplies the operation and
+       a matching feature query. */
+    out->has_async_compute = 0;
+    out->has_heap_aliasing = 0;
+    out->has_bindless = 0;
+    out->has_mesh_shader = 0;
+    out->has_ray_query = 0;
+}
+
+uint8_t k_gfx_swapchain_is_hdr(void) {
+    return gfx.hdr10 ? 1 : 0;
+}
+
+int64_t k_gfx_copy_pass_count(void) {
+    return gfx.copy_passes;
+}
+
+int64_t k_gfx_vram_bytes(void) {
+    return gfx.vram_bytes;
+}
+
+int64_t k_gfx_vram_budget(void) {
+    int ram_mb = SDL_GetSystemRAM();
+    int64_t est = (ram_mb > 0) ? ((int64_t)ram_mb * 1024LL * 1024LL) / 2LL : (512LL * 1024LL * 1024LL);
+    if (est < 256LL * 1024LL * 1024LL) est = 256LL * 1024LL * 1024LL;
+    return est;
+}
+
+int32_t k_gfx_shader_format_active(void) {
+    if (!gfx.dev) return 0;
+    if (gfx.format == SDL_GPU_SHADERFORMAT_SPIRV) return K_GFX_SHADER_FMT_SPIRV;
+    if (gfx.format == SDL_GPU_SHADERFORMAT_DXBC)  return K_GFX_SHADER_FMT_DXBC;
+    if (gfx.format == SDL_GPU_SHADERFORMAT_DXIL)  return K_GFX_SHADER_FMT_DXIL;
+    if (gfx.format == SDL_GPU_SHADERFORMAT_MSL)   return K_GFX_SHADER_FMT_MSL;
+    return 0;
+}
+
+int64_t k_gfx_gpu_finish_us(void) {
+    if (!gfx_need_device("gpu_finish_us")) return 0;
+    uint64_t t0 = SDL_GetTicksNS();
+    if (!gfx_finish()) return 0;
+    uint64_t t1 = SDL_GetTicksNS();
+    return (int64_t)((t1 - t0) / 1000u);
 }
 
 double k_gfx_time(void) {

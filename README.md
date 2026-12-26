@@ -21,6 +21,19 @@ and [ui](../../docs/stdlib.md#ui).
 
 ## Using it
 
+The v2.0 RHI rollout and its fail-closed native backend gates are documented
+in [RHI_V2_PLAN.md](RHI_V2_PLAN.md).
+
+The first v2 vertical slice is live in the package API. `ShaderArtifact` and
+`PsoArtifact` validate version, stage, format, digest, resource layout, target
+formats and sample count before reaching the backend. `compute_from_artifact`,
+`pipeline_from_artifacts` and `pipeline_from_pso_artifact` use the existing
+live handle tables, while `warm_pipeline` materializes a graphics PSO variant
+against real targets before frame zero. The SDL_GPU fallback remains
+fail-closed. Native queue, heap aliasing, descriptor indexing, mesh shader and
+ray query capabilities stay disabled until their backend operations are
+implemented and verified on hardware.
+
 The three are blessed packages of K: a program imports them by name,
 
 ```klang

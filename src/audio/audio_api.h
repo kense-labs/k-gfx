@@ -12,12 +12,14 @@ typedef struct { uint8_t *data; int64_t len; } k_audio_bytes;
 typedef struct { float *data; int64_t len; } k_audio_f32_slice;
 typedef struct { uint64_t id; } k_audio_sound;
 typedef struct { uint64_t id; } k_audio_voice;
+typedef struct { uint64_t id; } k_audio_stream;
 #pragma pack(pop)
 
 #define K_AUDIO_CONSTANTS(X) \
     X(i32, MAX_SOUNDS, 512) \
     X(i32, MAX_VOICES, 128) \
-    X(i32, MAX_BUSES, 8)
+    X(i32, MAX_BUSES, 8) \
+    X(i32, MAX_STREAMS, 16)
 #define K_AUDIO_CONST(type, name, value) enum { K_AUDIO_##name = value };
 K_AUDIO_CONSTANTS(K_AUDIO_CONST)
 #undef K_AUDIO_CONST
@@ -41,7 +43,12 @@ K_AUDIO_CONSTANTS(K_AUDIO_CONST)
     X(uint8_t, k_audio_set_bus_compressor, (int64_t bus_id, float thresh_db, float ratio, int64_t sidechain_bus)) \
     X(uint8_t, k_audio_render, (k_audio_f32_slice out)) \
     X(double, k_audio_voice_position, (k_audio_voice voice)) \
-    X(uint8_t, k_audio_seek, (k_audio_voice voice, double seconds))
+    X(uint8_t, k_audio_seek, (k_audio_voice voice, double seconds)) \
+    X(k_audio_stream, k_audio_stream_open, (int64_t sample_rate, int64_t channels, float volume, int64_t bus_id)) \
+    X(int64_t, k_audio_stream_push, (k_audio_stream stream, k_audio_f32_slice samples)) \
+    X(int64_t, k_audio_stream_queued, (k_audio_stream stream)) \
+    X(uint8_t, k_audio_stream_set, (k_audio_stream stream, float volume, float pan, float cutoff_hz)) \
+    X(void, k_audio_stream_close, (k_audio_stream stream))
 
 #define K_AUDIO_PROTO(ret, name, params) ret name params;
 K_AUDIO_API(K_AUDIO_PROTO)

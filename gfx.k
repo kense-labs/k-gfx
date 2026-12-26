@@ -62,6 +62,7 @@ let WAIT_WHEN_IDLE: i32 = 256;
 // A window, input, events and time, and no GPU device: another renderer draws
 // into native_window() and tells presented() what it showed each frame.
 let WINDOW_ONLY: i32 = 64;
+let HDR10: i32 = 128;
 // native_kind() on Linux: what native_window() and native_display() are.
 let NATIVE_WAYLAND: i32 = 1;
 let NATIVE_X11: i32 = 2;
@@ -92,6 +93,12 @@ let CURSOR_W_RESIZE: i32 = 19;
 let VERTEX: i32 = 0;
 let FRAGMENT: i32 = 1;
 let COMPUTE: i32 = 2;
+
+// Precompiled runtime shader bytecode formats.
+let SHADER_FMT_SPIRV: i32 = 1;
+let SHADER_FMT_DXBC: i32 = 2;
+let SHADER_FMT_DXIL: i32 = 4;
+let SHADER_FMT_MSL: i32 = 8;
 
 // Buffer usage, combined with |.
 let BUFFER_VERTEX: i32 = 1;
@@ -338,6 +345,105 @@ struct FrameStats {
     bytes_uploaded: i64 = 0,
 }
 
+struct DeviceCaps {
+    has_dxil: bool = false,
+    has_hdr10: bool = false,
+    has_bc7: bool = false,
+    has_astc: bool = false,
+    has_indirect_draw: bool = false,
+    has_hw_rt: bool = false,
+    max_tex_array_layers: i32 = 0,
+    max_compute_workgroup_x: i32 = 0,
+    // These remain false until a native backend proves the operation and
+    // exposes a validated implementation. SDL_GPU itself has no portable
+    // queue, heap-aliasing, descriptor-indexing, mesh, or ray-query API.
+    has_async_compute: bool = false,
+    has_heap_aliasing: bool = false,
+    has_bindless: bool = false,
+    has_mesh_shader: bool = false,
+    has_ray_query: bool = false,
+}
+
+struct BytecodeDesc {
+    format: i32 = 0,
+    num_samplers: i32 = 0,
+    num_storage_tex_ro: i32 = 0,
+    num_storage_tex_rw: i32 = 0,
+    num_storage_buf_ro: i32 = 0,
+    num_storage_buf_rw: i32 = 0,
+    num_uniform_bufs: i32 = 0,
+    local_x: i32 = 1,
+    local_y: i32 = 1,
+    local_z: i32 = 1,
+}
+
+// Cooked Shader Artifact metadata. The bytecode remains in the compiler's
+// blob or platform cache, while this bounded record is used to reject stale,
+// truncated, or mismatched artifacts before a pipeline is warmed.
+let ARTIFACT_MAGIC: i32 = 826820179; // 0x31484653, "SFH1"
+let ARTIFACT_VERSION: i32 = 1;
+let PSO_ARTIFACT_MAGIC: i32 = 827282256; // 0x314F5350, "PSO1"
+let PSO_ARTIFACT_VERSION: i32 = 1;
+struct ShaderArtifact {
+    magic: i32 = ARTIFACT_MAGIC,
+    version: i32 = ARTIFACT_VERSION,
+    format: i32 = 0,
+    stage: i32 = COMPUTE,
+    entry_hash: u64 = 0,
+    byte_len: i64 = 0,
+    byte_hash: u64 = 0,
+    num_samplers: i32 = 0,
+    num_storage_tex_ro: i32 = 0,
+    num_storage_tex_rw: i32 = 0,
+    num_storage_buf_ro: i32 = 0,
+    num_storage_buf_rw: i32 = 0,
+    num_uniform_bufs: i32 = 0,
+    local_x: i32 = 1,
+    local_y: i32 = 1,
+    local_z: i32 = 1,
+}
+
+fn artifact_hash(bytes: const u8[:]) -> u64 {
+    var h: u64 = 14695981039346656037;
+    for b in bytes { h = (h ^ b) * 1099511628211; }
+    return h;
+}
+
+fn artifact_valid(a: const ShaderArtifact&, bytes: const u8[:]) -> bool {
+    if a.magic != ARTIFACT_MAGIC || a.version != ARTIFACT_VERSION { return false; }
+    if a.format != SHADER_FMT_SPIRV && a.format != SHADER_FMT_DXBC &&
+       a.format != SHADER_FMT_DXIL && a.format != SHADER_FMT_MSL { return false; }
+    if a.stage != VERTEX && a.stage != FRAGMENT && a.stage != COMPUTE { return false; }
+    if a.byte_len <= 0 || a.byte_len != bytes.len || a.byte_hash != artifact_hash(bytes) { return false; }
+    if a.local_x <= 0 || a.local_y <= 0 || a.local_z <= 0 { return false; }
+    return a.num_samplers >= 0 && a.num_storage_tex_ro >= 0 && a.num_storage_tex_rw >= 0 &&
+           a.num_storage_buf_ro >= 0 && a.num_storage_buf_rw >= 0 && a.num_uniform_bufs >= 0;
+}
+
+fn artifact_valid_entry(a: const ShaderArtifact&, bytes: const u8[:], entry: const u8[:]) -> bool {
+    if !artifact_valid(a, bytes) || entry.len <= 0 || a.entry_hash == 0 { return false; }
+    a.entry_hash == artifact_hash(entry)
+}
+
+struct PsoArtifact {
+    magic: i32 = PSO_ARTIFACT_MAGIC,
+    version: i32 = PSO_ARTIFACT_VERSION,
+    vertex_hash: u64 = 0,
+    fragment_hash: u64 = 0,
+    color_count: i32 = 0,
+    color_formats: i32[4] = [0; 4],
+    depth_format: i32 = 0,
+    samples: i32 = 1,
+}
+
+fn pso_artifact_valid(p: const PsoArtifact&) -> bool {
+    if p.magic != PSO_ARTIFACT_MAGIC || p.version != PSO_ARTIFACT_VERSION { return false; }
+    if p.vertex_hash == 0 || p.fragment_hash == 0 || p.color_count < 0 || p.color_count > 4 { return false; }
+    if p.samples != 1 && p.samples != 2 && p.samples != 4 && p.samples != 8 { return false; }
+    for i in p.color_count { if p.color_formats[i] <= 0 { return false; } }
+    true
+}
+
 // GPU indirect command layouts matching SDL_GPU / Vulkan / Metal / D3D12.
 struct IndirectDrawCmd {
     num_vertices: u32 = 0,
@@ -492,6 +598,20 @@ fn frame_stats() -> FrameStats {
     s
 }
 extern fn reset_stats() = "k_gfx_reset_stats";
+extern fn get_caps_into(out: DeviceCaps&) = "k_gfx_get_caps";
+fn caps() -> DeviceCaps {
+    var c = DeviceCaps {};
+    get_caps_into(c);
+    c
+}
+extern fn swapchain_is_hdr() -> bool = "k_gfx_swapchain_is_hdr";
+extern fn begin_copy_batch() -> bool = "k_gfx_begin_copy_batch";
+extern fn end_copy_batch() = "k_gfx_end_copy_batch";
+extern fn copy_pass_count() -> i64 = "k_gfx_copy_pass_count";
+extern fn vram_bytes() -> i64 = "k_gfx_vram_bytes";
+extern fn vram_budget() -> i64 = "k_gfx_vram_budget";
+extern fn shader_format_active() -> i32 = "k_gfx_shader_format_active";
+extern fn gpu_finish_us() -> i64 = "k_gfx_gpu_finish_us";
 extern fn ticks_us() -> i64 = "k_gfx_ticks_us";
 extern fn push_debug_group(name: const u8[:]) = "k_gfx_push_debug_group";
 extern fn pop_debug_group() = "k_gfx_pop_debug_group";
@@ -818,8 +938,85 @@ fn pipeline(vs: const u8[:], fs: const u8[:], desc: PipelineDesc) -> Pipeline {
     create_pipeline(vs, fs, desc)
 }
 fn pipeline(vs: const u8[:], fs: const u8[:]) -> Pipeline { pipeline(vs, fs, PipelineDesc {}) }
+// The cooked graphics artifact is the same embed_shader blob consumed by the
+// live pipeline table. Validation happens before the call so stale metadata
+// cannot reach the backend. The active backend still controls how its blob
+// format is materialized.
+fn pipeline_from_artifacts(vs: const u8[:], fs: const u8[:],
+                           vs_artifact: ShaderArtifact, fs_artifact: ShaderArtifact,
+                           desc: PipelineDesc) -> Pipeline {
+    if vs_artifact.stage != VERTEX || fs_artifact.stage != FRAGMENT ||
+       !artifact_valid(vs_artifact, vs) || !artifact_valid(fs_artifact, fs) ||
+       vs_artifact.format != shader_format_active() || fs_artifact.format != shader_format_active() {
+        return Pipeline { id: 0 }
+    }
+    create_pipeline(vs, fs, desc)
+}
 extern fn release(p: Pipeline) = "k_gfx_release_pipeline";
+// Materializes the target-format variant before the first render pass. This
+// calls the live pipeline table and keeps the normal lazy bind path intact.
+extern fn warm_pipeline_into(p: Pipeline, desc: const PassDesc&) -> bool = "k_gfx_warm_pipeline";
+fn warm_pipeline(p: Pipeline, desc: PassDesc) -> bool { warm_pipeline_into(p, desc) }
+// Builds and warms one cooked PSO record against the concrete render targets.
+// A failed warm releases the newly allocated live pipeline handle.
+fn pipeline_from_pso_artifact(vs: const u8[:], fs: const u8[:],
+                              vs_artifact: ShaderArtifact, fs_artifact: ShaderArtifact,
+                              pso: PsoArtifact, pass: PassDesc,
+                              desc: PipelineDesc) -> Pipeline {
+    if !pso_artifact_valid(pso) || pso.vertex_hash != vs_artifact.byte_hash ||
+       pso.fragment_hash != fs_artifact.byte_hash {
+        return Pipeline { id: 0 }
+    }
+    var ncolor = 0;
+    for i in 4 {
+        if pass.color[i].id == 0 { break; }
+        let target = texture_info(pass.color[i]);
+        if target.format != pso.color_formats[i] || target.samples != pso.samples {
+            return Pipeline { id: 0 }
+        }
+        ncolor += 1;
+    }
+    if ncolor != pso.color_count { return Pipeline { id: 0 }; }
+    if pass.depth.id != 0 {
+        let depth = texture_info(pass.depth);
+        if pso.depth_format == 0 || depth.format != pso.depth_format || depth.samples != pso.samples {
+            return Pipeline { id: 0 }
+        }
+    } else if pso.depth_format != 0 {
+        return Pipeline { id: 0 }
+    }
+    let p = pipeline_from_artifacts(vs, fs, vs_artifact, fs_artifact, desc);
+    if p.id == 0 || !warm_pipeline(p, pass) {
+        if p.id != 0 { release(p); }
+        return Pipeline { id: 0 }
+    }
+    p
+}
 extern fn compute_pipeline(cs: const u8[:]) -> ComputePipeline = "k_gfx_create_compute_pipeline";
+extern fn create_compute_from_bytecode(code: const u8[:], entry: const u8[:],
+                                       desc: const BytecodeDesc&) -> ComputePipeline = "k_gfx_compute_from_bytecode";
+fn compute_from_bytecode(code: const u8[:], entry: const u8[:], desc: BytecodeDesc) -> ComputePipeline {
+    create_compute_from_bytecode(code, entry, desc)
+}
+// Validates a cooked compute artifact and forwards its reflected bindings to
+// the same runtime constructor used by the regular compute path.
+fn compute_from_artifact(code: const u8[:], entry: const u8[:], artifact: ShaderArtifact) -> ComputePipeline {
+    if artifact.stage != COMPUTE || !artifact_valid_entry(artifact, code, entry) {
+        return ComputePipeline { id: 0 }
+    }
+    compute_from_bytecode(code, entry, BytecodeDesc {
+        format: artifact.format,
+        num_samplers: artifact.num_samplers,
+        num_storage_tex_ro: artifact.num_storage_tex_ro,
+        num_storage_tex_rw: artifact.num_storage_tex_rw,
+        num_storage_buf_ro: artifact.num_storage_buf_ro,
+        num_storage_buf_rw: artifact.num_storage_buf_rw,
+        num_uniform_bufs: artifact.num_uniform_bufs,
+        local_x: artifact.local_x,
+        local_y: artifact.local_y,
+        local_z: artifact.local_z,
+    })
+}
 extern fn release(p: ComputePipeline) = "k_gfx_release_compute_pipeline";
 
 // --- render passes and drawing -------------------------------------------------

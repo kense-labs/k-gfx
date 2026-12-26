@@ -12,6 +12,8 @@
 #define AUDIO_SOUNDS K_AUDIO_MAX_SOUNDS
 #define AUDIO_VOICES K_AUDIO_MAX_VOICES
 #define AUDIO_BUSES  K_AUDIO_MAX_BUSES
+#define AUDIO_STREAMS K_AUDIO_MAX_STREAMS
+#define AUDIO_STREAM_RING_FRAMES 32768
 #define AUDIO_HRTF_RING 64
 
 static const int AUDIO_COMB_LEN_L[4] = { 1116, 1188, 1277, 1356 };
@@ -68,6 +70,21 @@ typedef struct {
     bool loop;
 } audio_voice;
 
+typedef struct {
+    uint64_t id;
+    float *ring; /* AUDIO_STREAM_RING_FRAMES * 2 interleaved stereo */
+    int64_t rpos;
+    int64_t wpos;
+    int64_t count;
+    int rate;
+    int channels;
+    int bus_id;
+    float volume, pan;
+    float lp_cutoff_hz;
+    float b0, b1, b2, a1, a2;
+    float z1_l, z2_l, z1_r, z2_r;
+} audio_stream_slot;
+
 static struct {
     bool open, offline;
     int rate;
@@ -75,6 +92,7 @@ static struct {
     audio_sound sounds[AUDIO_SOUNDS];
     audio_voice voices[AUDIO_VOICES];
     audio_bus_dsp buses[AUDIO_BUSES];
+    audio_stream_slot streams[AUDIO_STREAMS];
     char error[1024];
     /* For what the listener hears now: when the last callback ran, how many
        frames it mixed, and the device's buffer, all mixed ahead of the ear. */
@@ -226,6 +244,40 @@ static void audio_mix(float *out, int64_t frames) {
                 if (voice->loop) voice->position = fmod(voice->position, (double)sound->frames);
                 else { voice->id = 0; break; }
             }
+        }
+    }
+
+    /* Mix lock-free streaming ring voices directly into their target buses. */
+    for (int s = 0; s < AUDIO_STREAMS; ++s) {
+        audio_stream_slot *st = &audio.streams[s];
+        if (!st->id || !st->ring || st->count <= 0) continue;
+        int bidx = (st->bus_id >= 0 && st->bus_id < AUDIO_BUSES) ? st->bus_id : 0;
+        if (!bus_active[bidx]) {
+            memset(bus_dry[bidx], 0, (size_t)frames * 2 * sizeof(float));
+            bus_active[bidx] = true;
+        }
+        float left  = st->volume * (st->pan > 0 ? 1.0f - st->pan : 1.0f);
+        float right = st->volume * (st->pan < 0 ? 1.0f + st->pan : 1.0f);
+        float *bdry = bus_dry[bidx];
+        int64_t avail = st->count < frames ? st->count : frames;
+        for (int64_t f = 0; f < avail; ++f) {
+            int64_t idx = st->rpos;
+            float sl = st->ring[idx * 2]     * left;
+            float sr = st->ring[idx * 2 + 1] * right;
+            st->rpos = (idx + 1) & (AUDIO_STREAM_RING_FRAMES - 1);
+            st->count--;
+            if (st->lp_cutoff_hz > 0.0f) {
+                float yl = st->b0 * sl + st->z1_l;
+                st->z1_l = st->b1 * sl - st->a1 * yl + st->z2_l;
+                st->z2_l = st->b2 * sl - st->a2 * yl;
+                sl = yl;
+                float yr = st->b0 * sr + st->z1_r;
+                st->z1_r = st->b1 * sr - st->a1 * yr + st->z2_r;
+                st->z2_r = st->b2 * sr - st->a2 * yr;
+                sr = yr;
+            }
+            bdry[f * 2]     += sl;
+            bdry[f * 2 + 1] += sr;
         }
     }
 
@@ -398,9 +450,11 @@ void k_audio_close(void) {
         SDL_QuitSubSystem(SDL_INIT_AUDIO);
     }
     for (int i = 0; i < AUDIO_SOUNDS; ++i) free(audio.sounds[i].samples);
+    for (int i = 0; i < AUDIO_STREAMS; ++i) free(audio.streams[i].ring);
     memset(audio.sounds, 0, sizeof audio.sounds);
     memset(audio.voices, 0, sizeof audio.voices);
     memset(audio.buses, 0, sizeof audio.buses);
+    memset(audio.streams, 0, sizeof audio.streams);
     audio.open = false;
 }
 
@@ -755,4 +809,129 @@ uint8_t k_audio_render(k_audio_f32_slice out) {
     }
     audio_unlock();
     return ok;
+}
+
+static audio_stream_slot *audio_find_stream(k_audio_stream h) {
+    for (int i = 0; h.id && i < AUDIO_STREAMS; ++i)
+        if (audio.streams[i].id == h.id) return &audio.streams[i];
+    return NULL;
+}
+
+k_audio_stream k_audio_stream_open(int64_t sample_rate, int64_t channels, float volume, int64_t bus_id) {
+    k_audio_stream res = { 0 };
+    if (!audio_rate(sample_rate)) { audio_fail("stream_open: invalid sample rate"); return res; }
+    if (channels != 1 && channels != 2) { audio_fail("stream_open: channels must be 1 or 2"); return res; }
+    if (!(volume >= 0.0f && volume <= 1.0f)) { audio_fail("stream_open: volume must be 0..1"); return res; }
+    if (bus_id < 0 || bus_id >= AUDIO_BUSES) bus_id = 0;
+    float *ring = (float *)calloc((size_t)AUDIO_STREAM_RING_FRAMES * 2, sizeof(float));
+    if (!ring) { audio_fail("stream_open: out of memory"); return res; }
+    audio_lock();
+    if (!audio.open) {
+        audio_fail("audio is not open");
+        audio_unlock();
+        free(ring);
+        return res;
+    }
+    audio_stream_slot *slot = NULL;
+    for (int i = 0; i < AUDIO_STREAMS; ++i)
+        if (!audio.streams[i].id) { slot = &audio.streams[i]; break; }
+    if (!slot) {
+        audio_fail("all 16 streaming slots are in use");
+        audio_unlock();
+        free(ring);
+        return res;
+    }
+    uint64_t id = audio_id();
+    if (!id) {
+        audio_unlock();
+        free(ring);
+        return res;
+    }
+    memset(slot, 0, sizeof *slot);
+    slot->id = id;
+    slot->ring = ring;
+    slot->rate = (int)sample_rate;
+    slot->channels = (int)channels;
+    slot->bus_id = (int)bus_id;
+    slot->volume = volume;
+    slot->pan = 0.0f;
+    res.id = id;
+    audio_unlock();
+    return res;
+}
+
+int64_t k_audio_stream_push(k_audio_stream stream, k_audio_f32_slice samples) {
+    if (!stream.id || !samples.data || samples.len <= 0) return 0;
+    audio_lock();
+    audio_stream_slot *st = audio_find_stream(stream);
+    if (!st || !st->ring) { audio_unlock(); return 0; }
+    int ch = st->channels;
+    int64_t in_frames = samples.len / ch;
+    int64_t space = AUDIO_STREAM_RING_FRAMES - st->count;
+    int64_t take = in_frames < space ? in_frames : space;
+    for (int64_t f = 0; f < take; ++f) {
+        float l = 0.0f, r = 0.0f;
+        memcpy(&l, (const uint8_t *)samples.data + (size_t)(f * ch) * sizeof(float), sizeof(float));
+        if (ch == 2) memcpy(&r, (const uint8_t *)samples.data + (size_t)(f * ch + 1) * sizeof(float), sizeof(float));
+        else r = l;
+        if (!(l >= -1.0f && l <= 1.0f)) l = 0.0f;
+        if (!(r >= -1.0f && r <= 1.0f)) r = 0.0f;
+        int64_t wp = st->wpos;
+        st->ring[wp * 2] = l;
+        st->ring[wp * 2 + 1] = r;
+        st->wpos = (wp + 1) & (AUDIO_STREAM_RING_FRAMES - 1);
+        st->count++;
+    }
+    audio_unlock();
+    return take;
+}
+
+int64_t k_audio_stream_queued(k_audio_stream stream) {
+    audio_lock();
+    audio_stream_slot *st = audio_find_stream(stream);
+    int64_t q = st ? st->count : 0;
+    audio_unlock();
+    return q;
+}
+
+uint8_t k_audio_stream_set(k_audio_stream stream, float volume, float pan, float cutoff_hz) {
+    if (!(volume >= 0.0f && volume <= 1.0f && pan >= -1.0f && pan <= 1.0f && cutoff_hz >= 0.0f))
+        return audio_fail("stream_set: invalid params");
+    audio_lock();
+    audio_stream_slot *st = audio_find_stream(stream);
+    bool ok = false;
+    if (st) {
+        st->volume = volume;
+        st->pan = pan;
+        if (cutoff_hz <= 0.0f || cutoff_hz >= audio.rate * 0.45f) {
+            st->lp_cutoff_hz = 0.0f;
+        } else {
+            double w0 = 2.0 * 3.14159265358979323846 * (double)cutoff_hz / (double)audio.rate;
+            double cosw = cos(w0), sinw = sin(w0);
+            double alpha = sinw / 1.4142135623730951;
+            double a0 = 1.0 + alpha;
+            st->b0 = (float)((1.0 - cosw) * 0.5 / a0);
+            st->b1 = (float)((1.0 - cosw) / a0);
+            st->b2 = st->b0;
+            st->a1 = (float)(-2.0 * cosw / a0);
+            st->a2 = (float)((1.0 - alpha) / a0);
+            st->lp_cutoff_hz = cutoff_hz;
+        }
+        ok = true;
+    }
+    audio_unlock();
+    return ok ? 1 : 0;
+}
+
+void k_audio_stream_close(k_audio_stream stream) {
+    if (!stream.id) return;
+    float *ring = NULL;
+    audio_lock();
+    audio_stream_slot *st = audio_find_stream(stream);
+    if (st) {
+        ring = st->ring;
+        memset(st, 0, sizeof *st);
+    }
+    audio_unlock();
+    free(ring);
 }

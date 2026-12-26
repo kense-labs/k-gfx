@@ -127,6 +127,36 @@ typedef struct {
     int64_t bytes_uploaded;
 } k_gfx_frame_stats;
 
+typedef struct {
+    uint8_t has_dxil;
+    uint8_t has_hdr10;
+    uint8_t has_bc7;
+    uint8_t has_astc;
+    uint8_t has_indirect_draw;
+    uint8_t has_hw_rt;
+    int32_t max_tex_array_layers;
+    int32_t max_compute_workgroup_x;
+    /* Native RHI capabilities. SDL_GPU v1 does not expose these operations,
+       so the portable layer reports zero until a backend implements and
+       validates the corresponding native operation. */
+    uint8_t has_async_compute;
+    uint8_t has_heap_aliasing;
+    uint8_t has_bindless;
+    uint8_t has_mesh_shader;
+    uint8_t has_ray_query;
+} k_gfx_device_caps;
+
+typedef struct {
+    int32_t format;          /* SHADER_FMT_* */
+    int32_t num_samplers;
+    int32_t num_storage_tex_ro;
+    int32_t num_storage_tex_rw;
+    int32_t num_storage_buf_ro;
+    int32_t num_storage_buf_rw;
+    int32_t num_uniform_bufs;
+    int32_t local_x, local_y, local_z;
+} k_gfx_bytecode_desc;
+
 #pragma pack(pop)
 
 #define K_GFX_API(X) \
@@ -164,6 +194,15 @@ typedef struct {
     X(int64_t, k_gfx_open_count, (void)) \
     X(void, k_gfx_get_stats, (k_gfx_frame_stats *out)) \
     X(void, k_gfx_reset_stats, (void)) \
+    X(void, k_gfx_get_caps, (k_gfx_device_caps *out)) \
+    X(uint8_t, k_gfx_swapchain_is_hdr, (void)) \
+    X(uint8_t, k_gfx_begin_copy_batch, (void)) \
+    X(void, k_gfx_end_copy_batch, (void)) \
+    X(int64_t, k_gfx_copy_pass_count, (void)) \
+    X(int64_t, k_gfx_vram_bytes, (void)) \
+    X(int64_t, k_gfx_vram_budget, (void)) \
+    X(int32_t, k_gfx_shader_format_active, (void)) \
+    X(int64_t, k_gfx_gpu_finish_us, (void)) \
     X(int64_t, k_gfx_ticks_us, (void)) \
     X(void, k_gfx_push_debug_group, (k_gfx_bytes name)) \
     X(void, k_gfx_pop_debug_group, (void)) \
@@ -227,7 +266,9 @@ typedef struct {
     /* Pipelines. */ \
     X(k_gfx_pipeline, k_gfx_create_pipeline, (k_gfx_bytes vs, k_gfx_bytes fs, const k_gfx_pipeline_desc *desc)) \
     X(void, k_gfx_release_pipeline, (k_gfx_pipeline p)) \
+    X(uint8_t, k_gfx_warm_pipeline, (k_gfx_pipeline p, const k_gfx_pass_desc *desc)) \
     X(k_gfx_compute_pipeline, k_gfx_create_compute_pipeline, (k_gfx_bytes cs)) \
+    X(k_gfx_compute_pipeline, k_gfx_compute_from_bytecode, (k_gfx_bytes code, k_gfx_bytes entry, const k_gfx_bytecode_desc *desc)) \
     X(void, k_gfx_release_compute_pipeline, (k_gfx_compute_pipeline p)) \
     /* Render passes and drawing. */ \
     X(uint8_t, k_gfx_begin_pass, (const k_gfx_pass_desc *desc)) \
@@ -269,6 +310,7 @@ K_GFX_API(K_GFX_PROTO)
     X(i32, DEBUG, 32) \
     X(i32, WAIT_WHEN_IDLE, 256) \
     X(i32, WINDOW_ONLY, 64) \
+    X(i32, HDR10, 128) \
     /* native_kind() on Linux. */ \
     X(i32, NATIVE_WAYLAND, 1) \
     X(i32, NATIVE_X11, 2) \
@@ -297,6 +339,15 @@ K_GFX_API(K_GFX_PROTO)
     X(i32, VERTEX, 0) \
     X(i32, FRAGMENT, 1) \
     X(i32, COMPUTE, 2) \
+    /* Precompiled runtime shader bytecode formats. */ \
+    X(i32, SHADER_FMT_SPIRV, 1) \
+    X(i32, SHADER_FMT_DXBC, 2) \
+    X(i32, SHADER_FMT_DXIL, 4) \
+    X(i32, SHADER_FMT_MSL, 8) \
+    X(i32, ARTIFACT_MAGIC, 826820179) \
+    X(i32, ARTIFACT_VERSION, 1) \
+    X(i32, PSO_ARTIFACT_MAGIC, 827282256) \
+    X(i32, PSO_ARTIFACT_VERSION, 1) \
     /* Buffer usage, SDL_GPUBufferUsageFlags. */ \
     X(i32, BUFFER_VERTEX, 1) \
     X(i32, BUFFER_INDEX, 2) \

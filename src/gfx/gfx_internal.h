@@ -58,6 +58,7 @@ typedef struct {
     k_gfx_texture_desc desc;   /* as created: mips resolved, formats K's */
     SDL_GPUTextureFormat format;
     uint32_t usage;             /* SDL usage flags */
+    int64_t byte_size;          /* estimated VRAM allocation in bytes */
     bool discarded;             /* multisampled, and a resolving pass dropped its samples */
 } gfx_texture_slot;
 
@@ -147,6 +148,11 @@ typedef struct {
     SDL_GPUCommandBuffer *cmd;
     SDL_GPURenderPass *pass;
     SDL_GPUComputePass *cpass;
+    SDL_GPUCopyPass *copy_pass;
+    bool copy_batch_active;
+    bool hdr10;
+    int64_t copy_passes;
+    int64_t vram_bytes;
     gfx_targets targets;                /* of the render pass */
     gfx_pipeline_slot *pipeline;        /* bound in the render pass */
     gfx_compute_slot *compute;          /* bound in the compute pass */
@@ -215,9 +221,11 @@ typedef struct {
     gfx_shader **shaders;
     int nshaders, shaders_cap;
 
-    /* D3DCompile, loaded from d3dcompiler_47.dll, for DXBC. */
+    /* D3DCompile (d3dcompiler_47.dll) for DXBC, and DXC (dxcompiler.dll) for SM 6.x DXIL. */
     void *d3dcompiler;
     void *d3dcompile;
+    void *dxcompiler_dll;
+    void *dxc_create_instance;
 } gfx_state;
 
 extern gfx_state gfx;
@@ -248,6 +256,7 @@ bool gfx_submit(void);
 /* Submits what has been recorded and waits until the GPU has done it all. */
 bool gfx_finish(void);
 void gfx_staging_close(void);
+void gfx_end_copy_batch_internal(void);
 
 /* The K format constants, mapped. */
 bool gfx_texture_format(int32_t format, SDL_GPUTextureFormat *out);
@@ -257,8 +266,9 @@ gfx_texture_slot *gfx_texture_slot_of(k_gfx_texture t);
 gfx_buffer_slot *gfx_buffer_slot_of(k_gfx_buffer b);
 bool gfx_create_screen(int w, int h);
 
-/* Whether HLSL can be turned into DXBC here: d3dcompiler_47.dll loaded. */
+/* Whether HLSL can be turned into DXBC (FXC) or SM 6.0+ DXIL (DXC). */
 bool gfx_have_dxbc(void);
+bool gfx_have_dxil(void);
 /* The SDL pipeline for drawing `p` into targets `t`, created on first use. */
 SDL_GPUGraphicsPipeline *gfx_pipeline_for(gfx_pipeline_slot *p, const gfx_targets *t);
 

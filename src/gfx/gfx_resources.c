@@ -143,6 +143,48 @@ void gfx_staging_close(void) {
     gfx_staging_used = 0;
 }
 
+void gfx_end_copy_batch_internal(void) {
+    if (gfx.copy_pass) {
+        SDL_EndGPUCopyPass(gfx.copy_pass);
+        gfx.copy_pass = NULL;
+    }
+    gfx.copy_batch_active = false;
+}
+
+uint8_t k_gfx_begin_copy_batch(void) {
+    if (!gfx_need_device("begin_copy_batch")) return 0;
+    if (gfx.pass || gfx.cpass)
+        return gfx_misuse("begin_copy_batch inside a %s pass: end it first",
+                          gfx.pass ? "render" : "compute");
+    if (gfx.copy_batch_active) return 1;
+    SDL_GPUCommandBuffer *cb = gfx_cmd();
+    if (!cb) return 0;
+    gfx.copy_pass = SDL_BeginGPUCopyPass(cb);
+    if (!gfx.copy_pass) return gfx_sdl_fail("beginning a copy batch");
+    gfx.copy_batch_active = true;
+    gfx.copy_passes++;
+    return 1;
+}
+
+void k_gfx_end_copy_batch(void) {
+    if (!gfx.dev) return;
+    gfx_end_copy_batch_internal();
+}
+
+static SDL_GPUCopyPass *gfx_copy_pass_begin(SDL_GPUCommandBuffer *cb, bool fresh, bool *owns_pass) {
+    if (!fresh && gfx.copy_batch_active && gfx.copy_pass) {
+        *owns_pass = false;
+        return gfx.copy_pass;
+    }
+    *owns_pass = true;
+    gfx.copy_passes++;
+    return SDL_BeginGPUCopyPass(cb);
+}
+
+static void gfx_copy_pass_end(SDL_GPUCopyPass *cp, bool owns_pass) {
+    if (owns_pass && cp) SDL_EndGPUCopyPass(cp);
+}
+
 /* Where a copy is recorded. A new resource's first contents go through a
    command buffer of their own, submitted at once: it can be created
    anywhere, even inside a pass, and nothing earlier can be using it. Any
@@ -188,11 +230,12 @@ static bool gfx_upload_buffer(SDL_GPUBuffer *buf, uint32_t offset, const void *d
     if (len) memcpy(p, data, len);
     if (zeros) memset(p + len, 0, zeros);
     SDL_UnmapGPUTransferBuffer(gfx.dev, tb);
-    SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass(cb);
+    bool owns_cp = true;
+    SDL_GPUCopyPass *cp = gfx_copy_pass_begin(cb, fresh, &owns_cp);
     SDL_GPUTransferBufferLocation src = { tb, at };
     SDL_GPUBufferRegion dst = { buf, offset, total };
     SDL_UploadToGPUBuffer(cp, &src, &dst, cycle);
-    SDL_EndGPUCopyPass(cp);
+    gfx_copy_pass_end(cp, owns_cp);
     gfx_staging_done(tb);
     gfx.cur_stats.bytes_uploaded += total;
     return gfx_copy_done(cb, fresh);
@@ -236,6 +279,7 @@ k_gfx_buffer k_gfx_create_buffer(int64_t usage, int64_t size, k_gfx_bytes data) 
     s->buf = buf;
     s->size = (uint32_t)size;
     s->usage = (uint32_t)usage;
+    gfx.vram_bytes += (int64_t)size;
     return h;
 }
 
@@ -261,6 +305,7 @@ uint8_t k_gfx_read_buffer(k_gfx_buffer b, int64_t offset, k_gfx_bytes out) {
         return gfx_misuse("read_buffer: %lld bytes at %lld are not all in a buffer of %u",
                           (long long)out.len, (long long)offset, s->size);
     if (!out.len) return 1;
+    gfx_end_copy_batch_internal();
     SDL_GPUCommandBuffer *cb = gfx_copy_cmd(false, "read_buffer");
     if (!cb) return 0;
     SDL_GPUTransferBuffer *tb = gfx_transfer((uint32_t)out.len, false);
@@ -294,12 +339,13 @@ uint8_t k_gfx_copy_buffer(k_gfx_buffer src, int64_t src_offset, k_gfx_buffer dst
     if (!size) return 1;
     SDL_GPUCommandBuffer *cb = gfx_copy_cmd(false, "copy_buffer");
     if (!cb) return 0;
-    SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass(cb);
+    bool owns_cp = true;
+    SDL_GPUCopyPass *cp = gfx_copy_pass_begin(cb, false, &owns_cp);
     SDL_GPUBufferLocation s_loc = { ss->buf, (Uint32)src_offset };
     SDL_GPUBufferLocation d_loc = { ds->buf, (Uint32)dst_offset };
     SDL_CopyGPUBufferToBuffer(cp, &s_loc, &d_loc, (Uint32)size,
                               dst_offset == 0 && size == (int64_t)ds->size);
-    SDL_EndGPUCopyPass(cp);
+    gfx_copy_pass_end(cp, owns_cp);
     return 1;
 }
 
@@ -313,6 +359,8 @@ void k_gfx_release_buffer(k_gfx_buffer b) {
     gfx_buffer_slot *s = gfx_buffer_slot_of(b);
     if (!s) return;
     SDL_ReleaseGPUBuffer(gfx.dev, s->buf);
+    gfx.vram_bytes -= (int64_t)s->size;
+    if (gfx.vram_bytes < 0) gfx.vram_bytes = 0;
     gfx_table_remove(&gfx.buffers, b.id);
 }
 
@@ -428,6 +476,17 @@ k_gfx_texture k_gfx_create_texture(const k_gfx_texture_desc *desc) {
     s->usage = usage;
     s->desc = d;
     s->desc.usage = (int32_t)usage;
+    int64_t est = 0;
+    int32_t layers = d.kind == K_GFX_TEXTURE_CUBE ? 6 : (d.kind == K_GFX_TEXTURE_2D_ARRAY ? d.depth : 1);
+    for (int32_t m = 0; m < d.mips; m++) {
+        uint32_t mw = (uint32_t)gfx_mip_size(d.width, m);
+        uint32_t mh = (uint32_t)gfx_mip_size(d.height, m);
+        uint32_t md = d.kind == K_GFX_TEXTURE_3D ? (uint32_t)gfx_mip_size(d.depth, m) : (uint32_t)layers;
+        est += (int64_t)SDL_CalculateGPUTextureFormatSize(format, mw, mh, md);
+    }
+    est *= (int64_t)(d.samples > 1 ? d.samples : 1);
+    s->byte_size = est;
+    gfx.vram_bytes += est;
     return h;
 }
 
@@ -492,7 +551,8 @@ static bool gfx_upload_texture(const SDL_GPUTextureRegion *reg, const void *data
     }
     memcpy(p, data, len);
     SDL_UnmapGPUTransferBuffer(gfx.dev, tb);
-    SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass(cb);
+    bool owns_cp = true;
+    SDL_GPUCopyPass *cp = gfx_copy_pass_begin(cb, fresh, &owns_cp);
     SDL_GPUTextureTransferInfo src;
     SDL_zero(src);
     src.transfer_buffer = tb;
@@ -502,8 +562,9 @@ static bool gfx_upload_texture(const SDL_GPUTextureRegion *reg, const void *data
     src.pixels_per_row = 0;
     src.rows_per_layer = 0;
     SDL_UploadToGPUTexture(cp, &src, reg, false);
-    SDL_EndGPUCopyPass(cp);
+    gfx_copy_pass_end(cp, owns_cp);
     gfx_staging_done(tb);
+    gfx.cur_stats.bytes_uploaded += len;
     return gfx_copy_done(cb, fresh);
 }
 
@@ -526,6 +587,7 @@ uint8_t k_gfx_update_texture(k_gfx_texture t, const k_gfx_region *region, k_gfx_
 /* The pixels of a texture region, into `out`, waiting for the GPU. */
 static bool gfx_download_texture(const SDL_GPUTextureRegion *reg, void *out, uint32_t len,
                                  const char *what) {
+    gfx_end_copy_batch_internal();
     SDL_GPUCommandBuffer *cb = gfx_copy_cmd(false, what);
     if (!cb) return false;
     SDL_GPUTransferBuffer *tb = gfx_transfer(len, false);
@@ -752,7 +814,8 @@ uint8_t k_gfx_copy_texture(k_gfx_texture src, const k_gfx_region *src_region,
         return gfx_misuse("copy_texture: region size mismatch or out of bounds");
     SDL_GPUCommandBuffer *cb = gfx_copy_cmd(false, "copy_texture");
     if (!cb) return 0;
-    SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass(cb);
+    bool owns_cp = true;
+    SDL_GPUCopyPass *cp = gfx_copy_pass_begin(cb, false, &owns_cp);
     SDL_GPUTextureLocation s_loc;
     SDL_GPUTextureLocation d_loc;
     SDL_zero(s_loc);
@@ -772,7 +835,7 @@ uint8_t k_gfx_copy_texture(k_gfx_texture src, const k_gfx_region *src_region,
     bool cycle_dst = (dr.x == 0 && dr.y == 0 && dr.z == 0 && dr.w == dmw && dr.h == dmh && dr.d == dmd
                       && ds->desc.mips == 1 && dlayers == 1);
     SDL_CopyGPUTextureToTexture(cp, &s_loc, &d_loc, (Uint32)sr.w, (Uint32)sr.h, (Uint32)sr.d, cycle_dst);
-    SDL_EndGPUCopyPass(cp);
+    gfx_copy_pass_end(cp, owns_cp);
     return 1;
 }
 
@@ -816,6 +879,8 @@ void k_gfx_release_texture(k_gfx_texture t) {
     gfx_texture_slot *s = gfx_texture_slot_of(t);
     if (!s) return;
     SDL_ReleaseGPUTexture(gfx.dev, s->tex);
+    gfx.vram_bytes -= s->byte_size;
+    if (gfx.vram_bytes < 0) gfx.vram_bytes = 0;
     gfx_table_remove(&gfx.textures, t.id);
 }
 
@@ -889,4 +954,5 @@ void gfx_release_resources(void) {
     gfx_table_clear(&gfx.buffers);
     gfx_table_clear(&gfx.textures);
     gfx_table_clear(&gfx.samplers);
+    gfx.vram_bytes = 0;
 }

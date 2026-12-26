@@ -8,10 +8,12 @@ import std;
 let MAX_SOUNDS: i32 = 512;
 let MAX_VOICES: i32 = 128;
 let MAX_BUSES: i32 = 8;
+let MAX_STREAMS: i32 = 16;
 
 // Zero means no resource. Handles are not reused after release or close.
 struct Sound { id: u64 }
 struct Voice { id: u64 }
+struct Stream { id: u64 }
 
 extern fn available() -> bool = "k_audio_available";
 extern fn open_raw(sample_rate: i64, offline: bool) -> bool = "k_audio_open";
@@ -93,3 +95,10 @@ extern fn render(out: f32[:]) -> bool = "k_audio_render";
 // playing. seek moves a playing voice to that many seconds into its sound.
 extern fn voice_position(voice: Voice) -> f64 = "k_audio_voice_position";
 extern fn seek(voice: Voice, seconds: f64) -> bool = "k_audio_seek";
+
+// Lock-free streaming ring voices for large music/dialogue streams (up to 16 simultaneous).
+extern fn stream_open(sample_rate: i64, channels: i64, volume: f32, bus_id: i64) -> Stream = "k_audio_stream_open";
+extern fn stream_push(stream: Stream, samples: const f32[:]) -> i64 = "k_audio_stream_push";
+extern fn stream_queued(stream: Stream) -> i64 = "k_audio_stream_queued";
+extern fn stream_set(stream: Stream, volume: f32, pan: f32, cutoff_hz: f32) -> bool = "k_audio_stream_set";
+extern fn stream_close(stream: Stream) = "k_audio_stream_close";

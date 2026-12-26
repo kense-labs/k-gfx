@@ -18,6 +18,7 @@ static void gfx_reset_bindings(void) {
 
 uint8_t k_gfx_begin_pass(const k_gfx_pass_desc *d) {
     if (!gfx_need_device("begin_pass")) return 0;
+    gfx_end_copy_batch_internal();
     if (gfx.pass || gfx.cpass)
         return gfx_misuse("begin_pass inside a %s pass: end it first",
                           gfx.pass ? "render" : "compute");
@@ -438,6 +439,7 @@ void k_gfx_draw_indexed_indirect(k_gfx_buffer b, int64_t offset, int64_t draw_co
 
 uint8_t k_gfx_begin_compute(k_gfx_buffer_slice rw_buffers, k_gfx_texture_slice rw_textures) {
     if (!gfx_need_device("begin_compute")) return 0;
+    gfx_end_copy_batch_internal();
     if (gfx.pass || gfx.cpass)
         return gfx_misuse("begin_compute inside a %s pass: end it first",
                           gfx.pass ? "render" : "compute");
@@ -480,6 +482,7 @@ uint8_t k_gfx_begin_compute(k_gfx_buffer_slice rw_buffers, k_gfx_texture_slice r
 uint8_t k_gfx_begin_compute_targets(k_gfx_buffer_slice rw_buffers,
                                     k_gfx_compute_tex_target_slice rw_textures) {
     if (!gfx_need_device("begin_compute_targets")) return 0;
+    gfx_end_copy_batch_internal();
     if (gfx.pass || gfx.cpass)
         return gfx_misuse("begin_compute_targets inside a %s pass: end it first",
                           gfx.pass ? "render" : "compute");
