@@ -85,11 +85,11 @@ fn main() {
     let fmt = gfx::shader_format_active();
     let va = gfx::ShaderArtifact {
         format: fmt, stage: gfx::VERTEX, byte_len: VS.len,
-        byte_hash: gfx::artifact_hash(VS), ..
+        byte_hash: gfx::artifact_hash(VS), byte_digest: gfx::artifact_digest256(VS), ..
     };
     let fa = gfx::ShaderArtifact {
         format: fmt, stage: gfx::FRAGMENT, byte_len: FS.len,
-        byte_hash: gfx::artifact_hash(FS), ..
+        byte_hash: gfx::artifact_hash(FS), byte_digest: gfx::artifact_digest256(FS), ..
     };
     let target = gfx::texture(gfx::TextureDesc {
         kind: gfx::TEXTURE_2D, format: gfx::RGBA8,
