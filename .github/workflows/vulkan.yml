@@ -1,0 +1,60 @@
+name: Vulkan native
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  lavapipe:
+    runs-on: ubuntu-24.04
+    container: debian:trixie
+    timeout-minutes: 30
+    steps:
+      - run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates git build-essential cmake ninja-build libvulkan-dev mesa-vulkan-drivers vulkan-validationlayers glslang-tools spirv-tools libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxss-dev libxtst-dev xvfb xauth
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: cmake -S test/vulkan -B build/vulkan -G Ninja -DK_GFX_TEST_LAVAPIPE=ON -DK_GFX_TEST_FACADE=ON -DCMAKE_BUILD_TYPE=Release
+      - run: cmake --build build/vulkan -j 4
+      - name: Validate SPIR-V, aliasing, timeline, WSI indexed pixels, resize, recovery and SDL isolation
+        env:
+          VK_LAYER_VALIDATE_SYNC: "1"
+          VK_INSTANCE_LAYERS: VK_LAYER_KHRONOS_validation
+          VK_DRIVER_FILES: /usr/share/vulkan/icd.d/lvp_icd.json
+        run: |
+          test -f "$VK_DRIVER_FILES"
+          test -f /usr/share/vulkan/explicit_layer.d/VkLayer_khronos_validation.json
+          xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" ctest --test-dir build/vulkan --no-tests=error -V --output-junit results.xml
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: vulkan-lavapipe
+          path: |
+            build/vulkan/results.xml
+            build/vulkan/interleave.spv
+            build/vulkan/package/*.spv
+          if-no-files-found: error
+  hardware:
+    if: github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: [self-hosted, Linux, vulkan]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: cmake -S test/vulkan -B build/vulkan -G Ninja -DK_GFX_TEST_LAVAPIPE=OFF -DK_GFX_TEST_FACADE=ON -DCMAKE_BUILD_TYPE=Release
+      - run: cmake --build build/vulkan -j 4
+      - run: ctest --test-dir build/vulkan --no-tests=error -V --output-junit results.xml
+        env:
+          VK_INSTANCE_LAYERS: VK_LAYER_KHRONOS_validation
+          VK_LAYER_VALIDATE_SYNC: "1"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: vulkan-hardware
+          path: build/vulkan/results.xml
+          if-no-files-found: error

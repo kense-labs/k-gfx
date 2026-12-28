@@ -7,7 +7,7 @@
 import std;
 import vec;
 import math;
-import gfx;
+import gfx from "..";
 import gfx.audio;
 
 let SDF3D_WRITE_CS = """

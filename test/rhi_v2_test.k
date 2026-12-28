@@ -22,11 +22,24 @@ fn main() {
     assert(c.has_indirect_draw);
     assert(c.max_tex_array_layers >= 256);
     assert(c.max_compute_workgroup_x >= 256);
-    // SDL_GPU v1 has no portable native operation for these capabilities.
-    // The feature contract must stay fail-closed until a backend implements
-    // and validates the operation itself.
-    assert(!c.has_async_compute && !c.has_heap_aliasing && !c.has_bindless &&
-           !c.has_mesh_shader && !c.has_ray_query);
+    // SDL_GPU remains fail-closed. Metal may expose heap aliasing only after
+    // its native queue, event and heap probes succeed. Async compute,
+    // bindless, mesh and ray-query paths remain disabled in either case.
+    if gfx::backend_kind() == gfx::BACKEND_SDL_GPU {
+        assert(!c.has_async_compute && !c.has_heap_aliasing && !c.has_bindless &&
+               !c.has_mesh_shader && !c.has_ray_query);
+    } else if gfx::backend_kind() == gfx::BACKEND_VULKAN {
+        assert(c.has_heap_aliasing && !c.has_bindless && !c.has_mesh_shader && !c.has_ray_query);
+        assert(gfx::native_operation_supported(gfx::NATIVE_OP_COMPUTE_ENCODER));
+        assert(!gfx::native_operation_supported(gfx::NATIVE_OP_SWAPCHAIN));
+    } else if gfx::backend_kind() == gfx::BACKEND_D3D12 {
+        assert(c.has_async_compute && c.has_heap_aliasing && !c.has_bindless);
+        assert(gfx::native_operation_supported(gfx::NATIVE_OP_DESCRIPTOR_TABLE));
+        assert(!c.has_mesh_shader && !c.has_ray_query);
+    } else {
+        assert(c.has_heap_aliasing && gfx::native_operation_supported(gfx::NATIVE_OP_HEAP_ALIAS));
+        assert(!c.has_async_compute && !c.has_bindless && !c.has_mesh_shader && !c.has_ray_query);
+    }
 
     let vram_base = gfx::vram_bytes();
     assert(vram_base == 0); // user-allocated VRAM starts strictly at 0

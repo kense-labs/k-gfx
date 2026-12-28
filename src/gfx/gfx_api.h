@@ -36,6 +36,14 @@ enum { K_GFX_MAX_GAMEPADS = 4 };
 
 typedef struct { uint8_t *data; int64_t len; } k_gfx_bytes;   /* u8[:], the generated sl_u8 */
 
+typedef struct {
+    uint32_t pipeline, vertex_buffer, index_buffer;
+    int32_t index_offset, index_count;
+    uint32_t srgb_texture, linear_texture, material, sampler;
+    int32_t material_slot;
+    int64_t owner;
+} k_gfx_native_indexed_draw_desc;
+
 typedef struct { uint32_t id; } k_gfx_buffer;
 typedef struct { uint32_t id; } k_gfx_texture;
 typedef struct { uint32_t id; } k_gfx_sampler;
@@ -196,11 +204,55 @@ typedef struct {
     X(void, k_gfx_reset_stats, (void)) \
     X(void, k_gfx_get_caps, (k_gfx_device_caps *out)) \
     X(int32_t, k_gfx_backend_kind, (void)) \
+    X(int64_t, k_gfx_native_next_serial, (void)) \
     X(uint8_t, k_gfx_native_operation_supported, (int32_t operation)) \
     X(int32_t, k_gfx_native_queue_submit, (int32_t queue, int64_t wait_serial, int64_t signal_serial)) \
     X(int32_t, k_gfx_native_fence_wait, (int32_t queue, int64_t serial)) \
     X(uint32_t, k_gfx_native_heap_create, (int64_t size, int64_t alignment)) \
+    X(uint8_t, k_gfx_native_heap_release, (uint32_t heap)) \
     X(uint32_t, k_gfx_native_descriptor_table_create, (int32_t capacity)) \
+    X(uint8_t, k_gfx_native_descriptor_table_release, (uint32_t table)) \
+    X(int32_t, k_gfx_native_command_begin, (int32_t queue, int64_t wait_serial, int64_t signal_serial, int64_t owner)) \
+    X(int32_t, k_gfx_native_render_encoder_begin, (uint32_t resource, int64_t owner)) \
+    X(int32_t, k_gfx_native_render_encoder_begin_depth, (uint32_t color, uint32_t depth, int64_t owner)) \
+    X(int32_t, k_gfx_native_compute_encoder_begin, (int64_t owner)) \
+    X(int32_t, k_gfx_native_encoder_end, (void)) \
+    X(int32_t, k_gfx_native_command_end, (void)) \
+    X(void, k_gfx_native_command_abort, (void)) \
+    X(int32_t, k_gfx_native_owner_acquire, (int64_t owner)) \
+    X(int32_t, k_gfx_native_owner_release, (int64_t owner)) \
+    X(uint32_t, k_gfx_native_resource_create, (int32_t kind, int64_t size, int64_t owner)) \
+    X(uint32_t, k_gfx_native_texture_create, (int32_t width, int32_t height, int64_t owner)) \
+    X(uint32_t, k_gfx_native_texture_array_create, (int32_t width, int32_t height, int32_t layers, int64_t owner)) \
+    X(uint32_t, k_gfx_native_texture_array_create_ex, (int32_t width, int32_t height, int32_t layers, int32_t mips, int32_t srgb, int64_t owner)) \
+    X(uint32_t, k_gfx_native_texture_array_create_image, (k_gfx_bytes data, int32_t layers, int32_t mips, int32_t srgb, int64_t owner)) \
+    X(uint32_t, k_gfx_native_depth_create, (int32_t width, int32_t height, int64_t owner)) \
+    X(int32_t, k_gfx_native_bind_interleave, (uint32_t left, uint32_t right, uint32_t output, int64_t owner)) \
+    X(int32_t, k_gfx_native_resource_readback, (uint32_t resource, k_gfx_bytes data, int64_t owner)) \
+    X(int32_t, k_gfx_native_resource_upload, (uint32_t resource, int64_t offset, k_gfx_bytes data, int64_t owner)) \
+    X(int32_t, k_gfx_native_texture_upload, (uint32_t resource, k_gfx_bytes data, int64_t owner)) \
+    X(int32_t, k_gfx_native_texture_array_upload, (uint32_t resource, int32_t layer, k_gfx_bytes data, int64_t owner)) \
+    X(int32_t, k_gfx_native_texture_array_upload_image, (uint32_t resource, int32_t layer, k_gfx_bytes data, int64_t owner)) \
+    X(int32_t, k_gfx_native_texture_array_upload_image_ex, (uint32_t resource, int32_t layer, k_gfx_bytes data, int32_t generate_mips, int64_t owner)) \
+    X(int32_t, k_gfx_native_resource_info, (uint32_t resource, int32_t field)) \
+    X(int32_t, k_gfx_native_resource_use, (uint32_t resource, int64_t owner)) \
+    X(uint8_t, k_gfx_native_resource_release, (uint32_t resource, int64_t owner)) \
+    X(uint32_t, k_gfx_native_sampler_create, (int32_t min_filter, int32_t mag_filter, int32_t mip_filter, int32_t wrap_u, int32_t wrap_v, float max_anisotropy, int64_t owner)) \
+    X(uint8_t, k_gfx_native_sampler_release, (uint32_t sampler, int64_t owner)) \
+    X(uint32_t, k_gfx_native_pipeline_create, (int32_t kind, int64_t owner)) \
+    X(uint8_t, k_gfx_native_pipeline_release, (uint32_t pipeline, int64_t owner)) \
+    X(int32_t, k_gfx_native_draw, (uint32_t pipeline, uint32_t vertex_buffer, int32_t vertex_count, int32_t instance_count, int64_t owner)) \
+    X(int32_t, k_gfx_native_draw_range, (uint32_t pipeline, uint32_t vertex_buffer, int32_t vertex_offset, int32_t vertex_count, int32_t instance_count, int64_t owner)) \
+    X(int32_t, k_gfx_native_indexed_draw, (const k_gfx_native_indexed_draw_desc *draw)) \
+    X(int32_t, k_gfx_native_draw_post, (uint32_t pipeline, uint32_t texture, uint32_t material, int64_t owner)) \
+    X(int32_t, k_gfx_native_dispatch, (uint32_t pipeline, int32_t x, int32_t y, int32_t z, int64_t owner)) \
+    X(uint8_t, k_gfx_native_swapchain_available, (void)) \
+    X(uint32_t, k_gfx_native_swapchain_acquire, (int32_t width, int32_t height, int64_t owner)) \
+    X(uint8_t, k_gfx_native_swapchain_present, (uint32_t resource, int64_t owner)) \
+    X(uint8_t, k_gfx_native_recover, (int32_t width, int32_t height)) \
+    X(int32_t, k_gfx_native_failure_code, (void)) \
+    X(int64_t, k_gfx_native_failure_count, (void)) \
+    X(void, k_gfx_native_failure_clear, (void)) \
     X(uint8_t, k_gfx_swapchain_is_hdr, (void)) \
     X(uint8_t, k_gfx_begin_copy_batch, (void)) \
     X(void, k_gfx_end_copy_batch, (void)) \
@@ -373,6 +425,44 @@ K_GFX_API(K_GFX_PROTO)
     X(i32, NATIVE_OP_FENCE_WAIT, 2) \
     X(i32, NATIVE_OP_HEAP_ALIAS, 3) \
     X(i32, NATIVE_OP_BINDLESS_TABLE, 4) \
+    X(i32, NATIVE_OP_COMMAND_BUFFER, 5) \
+    X(i32, NATIVE_OP_RENDER_ENCODER, 6) \
+    X(i32, NATIVE_OP_COMPUTE_ENCODER, 7) \
+    X(i32, NATIVE_OP_RESOURCE_OWNERSHIP, 8) \
+    X(i32, NATIVE_OP_SWAPCHAIN, 9) \
+    X(i32, NATIVE_OP_INDEXED_DRAW, 10) \
+    X(i32, NATIVE_OP_TEXTURE_UPLOAD, 11) \
+    X(i32, NATIVE_OP_POST_PROCESS, 12) \
+    X(i32, NATIVE_OP_TEXTURE_ARRAY, 13) \
+    X(i32, NATIVE_OP_DEPTH_ATTACHMENT, 14) \
+    X(i32, NATIVE_OP_TEXTURE_ARRAY_IMAGE, 15) \
+    X(i32, NATIVE_OP_SAMPLER, 16) \
+    X(i32, NATIVE_OP_DESCRIPTOR_TABLE, 17) \
+    X(i32, NATIVE_FAILURE_NONE, 0) \
+    X(i32, NATIVE_FAILURE_INVALID, 1) \
+    X(i32, NATIVE_FAILURE_DEVICE_LOST, 2) \
+    X(i32, NATIVE_FAILURE_SUBMIT, 3) \
+    X(i32, NATIVE_FAILURE_FENCE_TIMEOUT, 4) \
+    X(i32, NATIVE_FAILURE_HEAP_ALLOC, 5) \
+    X(i32, NATIVE_FAILURE_OWNER_CONFLICT, 6) \
+    X(i32, NATIVE_FAILURE_ENCODER_CONFLICT, 7) \
+    X(i32, NATIVE_FAILURE_RESOURCE_IN_USE, 8) \
+    X(i32, NATIVE_FAILURE_SWAPCHAIN, 9) \
+    X(i32, NATIVE_RESOURCE_INFO_WIDTH, 1) \
+    X(i32, NATIVE_RESOURCE_INFO_HEIGHT, 2) \
+    X(i32, NATIVE_RESOURCE_INFO_MIPS, 3) \
+    X(i32, NATIVE_RESOURCE_INFO_SRGB, 4) \
+    X(i32, NATIVE_RESOURCE_BUFFER, 1) \
+    X(i32, NATIVE_RESOURCE_TEXTURE, 2) \
+    X(i32, NATIVE_RESOURCE_INDEX_BUFFER, 3) \
+    X(i32, NATIVE_RESOURCE_MATERIAL_BUFFER, 4) \
+    X(i32, NATIVE_RESOURCE_DEPTH_TEXTURE, 5) \
+    X(i32, NATIVE_RESOURCE_TEXTURE_ARRAY, 6) \
+    X(i32, NATIVE_PIPELINE_TRIANGLE, 1) \
+    X(i32, NATIVE_PIPELINE_COMPUTE_NOOP, 2) \
+    X(i32, NATIVE_PIPELINE_MESH_TEXTURED, 3) \
+    X(i32, NATIVE_PIPELINE_INTERLEAVE, 5) \
+    X(i32, NATIVE_PIPELINE_POST, 4) \
     /* Buffer usage, SDL_GPUBufferUsageFlags. */ \
     X(i32, BUFFER_VERTEX, 1) \
     X(i32, BUFFER_INDEX, 2) \

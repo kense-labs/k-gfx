@@ -137,6 +137,13 @@ static void gfx_staging_done(SDL_GPUTransferBuffer *tb) {
     if (tb != gfx_staging) SDL_ReleaseGPUTransferBuffer(gfx.dev, tb);
 }
 
+/* Only the queue fence in gfx_finish covers all prior uploads, including
+   fresh-resource submissions. Ordinary frame submission cannot rewind the
+   arena: the driver may still be reading those bytes. Keep the allocation. */
+void gfx_staging_retire(void) {
+    gfx_staging_used = 0;
+}
+
 void gfx_staging_close(void) {
     if (gfx_staging && gfx.dev) SDL_ReleaseGPUTransferBuffer(gfx.dev, gfx_staging);
     gfx_staging = NULL;

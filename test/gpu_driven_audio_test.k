@@ -8,7 +8,7 @@
 import std;
 import math;
 import vec;
-import gfx;
+import gfx from "..";
 import gfx.audio;
 
 let FILL_INDIRECT_CS = """
@@ -190,6 +190,21 @@ fn main() {
     assert(rb_bytes[0] == 0x00 && rb_bytes[2] == 0xFE && rb_bytes[3] == 0xCA);
     assert(rb_bytes[124] == 0x1F && rb_bytes[126] == 0xFE && rb_bytes[127] == 0xCA);
     print("ok k-gfx GPU dispatch_indirect + copy_buffer verified");
+
+    // A completed queue fence permits staging reuse. Pending copies to
+    // distinct offsets must still see their own bytes before each fence.
+    for batch in 4 {
+        for part in 8 {
+            let tag = (batch * 8 + part + 1) as u8;
+            let chunk: u8[16] = [tag; 16];
+            assert(gfx::update_buffer(copy_dst_buf, part * 16, chunk[..]));
+        }
+        gfx::flush();
+        assert(gfx::read_buffer(copy_dst_buf, 0, rb_bytes[..]));
+        for byte_idx in 128 {
+            assert(rb_bytes[byte_idx] == (batch * 8 + byte_idx / 16 + 1) as u8);
+        }
+    }
 
     // 4. Execute GPU-driven `draw_indexed_indirect` into `rt_src`, then hardware `blit` to `screen()`!
     let verts: V2[4] = [

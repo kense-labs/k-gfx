@@ -1,0 +1,38 @@
+name: D3D12 native
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        adapter: ${{ fromJSON(github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && '["warp","hardware"]' || '["warp"]') }}
+    runs-on: ${{ matrix.adapter == 'hardware' && fromJSON('["self-hosted","Windows","X64","d3d12"]') || 'windows-2022' }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: cmake -S test/d3d12 -B build/d3d12 -A x64 -DK_GFX_TEST_WARP=${{ matrix.adapter == 'warp' && 'ON' || 'OFF' }}
+      - run: cmake --build build/d3d12 --config Release
+      - run: ctest --test-dir build/d3d12 -C Release -V --no-tests=error --output-on-failure --output-junit results.xml
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: d3d12-${{ matrix.adapter }}
+          path: build/d3d12/results.xml
+          if-no-files-found: error
+      - if: matrix.adapter == 'hardware'
+        uses: ilammy/msvc-dev-cmd@v1
+      - if: matrix.adapter == 'hardware'
+        run: k audit
+      - if: matrix.adapter == 'hardware'
+        run: k build test/native_pipeline_e2e_test.k --locked --stdlib . -o build/d3d12/warm.exe
+      - if: matrix.adapter == 'hardware'
+        run: python test/windows_d3d12.py

@@ -82,6 +82,9 @@ fn main() {
 
     assert(gfx::open_headless(64, 64, 0));
     defer gfx::close();
+    // Finish SDL's initial screen-clear command before opening the isolated
+    // native stream. Native and SDL submissions must never overlap.
+    gfx::flush();
     let fmt = gfx::shader_format_active();
     let va = gfx::ShaderArtifact {
         format: fmt, stage: gfx::VERTEX, byte_len: VS.len,
@@ -116,18 +119,103 @@ fn main() {
     };
     assert(gfx::pso_artifact_valid(legacy_pso));
     let caps = gfx::caps();
-    let fallback = gfx::native_rhi_fallback(caps);
-    assert(fallback.backend == gfx::BACKEND_SDL_GPU);
-    assert(gfx::backend_kind() == gfx::BACKEND_SDL_GPU);
-    assert(!gfx::native_queue_available(fallback, gfx::QUEUE_COMPUTE));
-    assert(!gfx::native_heap_allowed(fallback, 4096, 256));
-    assert(!gfx::native_descriptor_allowed(fallback, 32));
-    assert(!gfx::native_submit_allowed(fallback, gfx::QUEUE_COMPUTE, 0, 1));
-    assert(!gfx::native_operation_supported(gfx::NATIVE_OP_QUEUE_SUBMIT));
-    assert(gfx::native_queue_submit(fallback, gfx::QUEUE_COMPUTE, 0, 1) == gfx::RHI_UNSUPPORTED);
-    assert(gfx::native_fence_wait(fallback, gfx::QUEUE_GRAPHICS, 1) == gfx::RHI_UNSUPPORTED);
-    assert(gfx::native_heap_create(fallback, 4096, 256).id == 0);
-    assert(gfx::native_descriptor_table_create(fallback, 32).id == 0);
+    let backend = gfx::backend_kind();
+    if backend == gfx::BACKEND_METAL {
+        // The first native adapter has one real graphics queue, shared-event
+        // fence ordering and MTLHeap allocation. Unsupported paths stay
+        // fail-closed until their resource contracts are implemented.
+        let native = gfx::native_rhi_device(caps, backend);
+        assert(gfx::native_operation_supported(gfx::NATIVE_OP_QUEUE_SUBMIT));
+        assert(gfx::native_operation_supported(gfx::NATIVE_OP_FENCE_WAIT));
+        assert(gfx::native_operation_supported(gfx::NATIVE_OP_HEAP_ALIAS));
+        assert(!gfx::native_operation_supported(gfx::NATIVE_OP_SWAPCHAIN));
+        assert(!gfx::native_operation_supported(gfx::NATIVE_OP_BINDLESS_TABLE));
+        assert(gfx::native_queue_available(native, gfx::QUEUE_GRAPHICS));
+        assert(!gfx::native_queue_available(native, gfx::QUEUE_COMPUTE));
+        assert(gfx::native_submit_allowed(native, gfx::QUEUE_GRAPHICS, 0, 1));
+        assert(gfx::native_queue_submit(native, gfx::QUEUE_GRAPHICS, 0, 1) == 1);
+        assert(gfx::native_fence_wait(native, gfx::QUEUE_GRAPHICS, 1) == 1);
+        assert(gfx::native_fence_wait(native, gfx::QUEUE_GRAPHICS, 99) == gfx::RHI_INVALID);
+        assert(gfx::native_failure_code() == gfx::NATIVE_FAILURE_INVALID);
+        assert(gfx::native_heap_create(native, 0, 256).id == 0);
+        assert(gfx::native_failure_code() == gfx::NATIVE_FAILURE_INVALID);
+        assert(gfx::native_heap_create(native, 4096, 3).id == 0);
+        assert(gfx::native_failure_code() == gfx::NATIVE_FAILURE_INVALID);
+        let heap = gfx::native_heap_create(native, 4096, 256);
+        assert(heap.id != 0 && heap.aliasing);
+        assert(gfx::native_heap_release(native, heap));
+        assert(!gfx::native_heap_release(native, heap));
+        assert(gfx::native_descriptor_table_create(native, 32).id == 0);
+
+        // A command buffer has an explicit owner domain. Real Metal render
+        // and compute encoders cannot overlap, and SDL_GPU resources cannot be
+        // passed into this path because only native handles are accepted.
+        let owner: i64 = 77;
+        assert(gfx::native_owner_acquire(native, owner) == 1);
+        assert(gfx::native_owner_acquire(native, owner + 1) == gfx::RHI_INVALID);
+        assert(gfx::begin_screen(float4 { 0.0, 0.0, 0.0, 1.0 }));
+        assert(gfx::native_command_begin(native, gfx::QUEUE_GRAPHICS, 1, 2, owner) == gfx::RHI_INVALID);
+        gfx::end_pass();
+        gfx::flush();
+        let target = gfx::native_resource_create(native, gfx::NATIVE_RESOURCE_TEXTURE, 4, owner);
+        assert(target != 0);
+        assert(gfx::native_resource_use(native, target, owner) == gfx::RHI_INVALID);
+        assert(gfx::native_command_begin(native, gfx::QUEUE_GRAPHICS, 1, 2, owner) == 1);
+        assert(!gfx::begin_screen(float4 { 0.0, 0.0, 0.0, 1.0 }));
+        assert(gfx::native_render_encoder_begin(native, target, owner) == 1);
+        assert(gfx::native_compute_encoder_begin(native, owner) == gfx::RHI_INVALID);
+        assert(gfx::native_encoder_end(native) == 1);
+        assert(gfx::native_command_end(native) == 1);
+        assert(!gfx::native_resource_release(native, target, owner));
+        assert(gfx::native_failure_code() == gfx::NATIVE_FAILURE_RESOURCE_IN_USE);
+        assert(gfx::native_fence_wait(native, gfx::QUEUE_GRAPHICS, 2) == 1);
+        assert(gfx::native_resource_release(native, target, owner));
+
+        // The compute encoder is a separate command stream and the negative
+        // mixed-encoder path is rejected before commit.
+        let target2 = gfx::native_resource_create(native, gfx::NATIVE_RESOURCE_TEXTURE, 4, owner);
+        assert(target2 != 0);
+        assert(gfx::native_owner_release(native, owner) == gfx::RHI_INVALID);
+        assert(gfx::native_command_begin(native, gfx::QUEUE_GRAPHICS, 2, 3, owner) == 1);
+        assert(gfx::native_compute_encoder_begin(native, owner) == 1);
+        assert(gfx::native_render_encoder_begin(native, target2, owner) == gfx::RHI_INVALID);
+        assert(gfx::native_encoder_end(native) == 1);
+        assert(gfx::native_command_end(native) == 1);
+        assert(gfx::native_fence_wait(native, gfx::QUEUE_GRAPHICS, 3) == 1);
+        assert(gfx::native_resource_release(native, target2, owner));
+
+        // Aborting after an encoder began must clear ownership marks so a
+        // failed command cannot strand a resource behind an unsignaled fence.
+        let target3 = gfx::native_resource_create(native, gfx::NATIVE_RESOURCE_TEXTURE, 4, owner);
+        assert(target3 != 0);
+        assert(gfx::native_command_begin(native, gfx::QUEUE_GRAPHICS, 3, 4, owner) == 1);
+        assert(gfx::native_render_encoder_begin(native, target3, owner) == 1);
+        gfx::native_command_abort(native);
+        assert(gfx::native_resource_release(native, target3, owner));
+        assert(gfx::native_owner_release(native, owner) == 1);
+        gfx::native_failure_clear();
+        assert(gfx::native_failure_code() == gfx::NATIVE_FAILURE_NONE);
+    } else if backend == gfx::BACKEND_D3D12 || backend == gfx::BACKEND_VULKAN {
+        let native = gfx::native_rhi_device(caps, backend);
+        assert(!gfx::native_operation_supported(gfx::NATIVE_OP_SWAPCHAIN));
+        assert(!gfx::native_operation_supported(gfx::NATIVE_OP_BINDLESS_TABLE));
+        let table = gfx::native_descriptor_table_create(native, 3);
+        assert(table.id != 0 && !table.bindless);
+        assert(gfx::native_descriptor_table_release(native, table));
+    } else {
+        let fallback = gfx::native_rhi_fallback(caps);
+        assert(fallback.backend == gfx::BACKEND_SDL_GPU);
+        assert(backend == gfx::BACKEND_SDL_GPU);
+        assert(!gfx::native_queue_available(fallback, gfx::QUEUE_COMPUTE));
+        assert(!gfx::native_heap_allowed(fallback, 4096, 256));
+        assert(!gfx::native_descriptor_allowed(fallback, 32));
+        assert(!gfx::native_submit_allowed(fallback, gfx::QUEUE_COMPUTE, 0, 1));
+        assert(!gfx::native_operation_supported(gfx::NATIVE_OP_QUEUE_SUBMIT));
+        assert(gfx::native_queue_submit(fallback, gfx::QUEUE_COMPUTE, 0, 1) == gfx::RHI_UNSUPPORTED);
+        assert(gfx::native_fence_wait(fallback, gfx::QUEUE_GRAPHICS, 1) == gfx::RHI_UNSUPPORTED);
+        assert(gfx::native_heap_create(fallback, 4096, 256).id == 0);
+        assert(gfx::native_descriptor_table_create(fallback, 32).id == 0);
+    }
     let p = gfx::pipeline_from_pso_artifact(VS, FS, va, fa, pso, pass, gfx::PipelineDesc {});
     assert(p.id != 0);
     gfx::release(target);

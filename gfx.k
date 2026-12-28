@@ -379,6 +379,50 @@ let NATIVE_OP_QUEUE_SUBMIT: i32 = 1;
 let NATIVE_OP_FENCE_WAIT: i32 = 2;
 let NATIVE_OP_HEAP_ALIAS: i32 = 3;
 let NATIVE_OP_BINDLESS_TABLE: i32 = 4;
+let NATIVE_OP_COMMAND_BUFFER: i32 = 5;
+let NATIVE_OP_RENDER_ENCODER: i32 = 6;
+let NATIVE_OP_COMPUTE_ENCODER: i32 = 7;
+let NATIVE_OP_RESOURCE_OWNERSHIP: i32 = 8;
+let NATIVE_OP_SWAPCHAIN: i32 = 9;
+let NATIVE_OP_INDEXED_DRAW: i32 = 10;
+let NATIVE_OP_TEXTURE_UPLOAD: i32 = 11;
+let NATIVE_OP_POST_PROCESS: i32 = 12;
+let NATIVE_OP_TEXTURE_ARRAY: i32 = 13;
+let NATIVE_OP_DEPTH_ATTACHMENT: i32 = 14;
+let NATIVE_OP_TEXTURE_ARRAY_IMAGE: i32 = 15;
+let NATIVE_OP_SAMPLER: i32 = 16;
+let NATIVE_OP_DESCRIPTOR_TABLE: i32 = 17;
+
+let NATIVE_RESOURCE_INFO_WIDTH: i32 = 1;
+let NATIVE_RESOURCE_INFO_HEIGHT: i32 = 2;
+let NATIVE_RESOURCE_INFO_MIPS: i32 = 3;
+let NATIVE_RESOURCE_INFO_SRGB: i32 = 4;
+
+// Native adapter failure telemetry. A non-zero code is sticky until the
+// caller clears it, so recovery tests can observe the exact rejected path.
+let NATIVE_FAILURE_NONE: i32 = 0;
+let NATIVE_FAILURE_INVALID: i32 = 1;
+let NATIVE_FAILURE_DEVICE_LOST: i32 = 2;
+let NATIVE_FAILURE_SUBMIT: i32 = 3;
+let NATIVE_FAILURE_FENCE_TIMEOUT: i32 = 4;
+let NATIVE_FAILURE_HEAP_ALLOC: i32 = 5;
+let NATIVE_FAILURE_OWNER_CONFLICT: i32 = 6;
+let NATIVE_FAILURE_ENCODER_CONFLICT: i32 = 7;
+let NATIVE_FAILURE_RESOURCE_IN_USE: i32 = 8;
+let NATIVE_FAILURE_SWAPCHAIN: i32 = 9;
+
+// Native resource kinds are opaque to the portable SDL_GPU path.
+let NATIVE_RESOURCE_BUFFER: i32 = 1;
+let NATIVE_RESOURCE_TEXTURE: i32 = 2;
+let NATIVE_RESOURCE_INDEX_BUFFER: i32 = 3;
+let NATIVE_RESOURCE_MATERIAL_BUFFER: i32 = 4;
+let NATIVE_RESOURCE_DEPTH_TEXTURE: i32 = 5;
+let NATIVE_RESOURCE_TEXTURE_ARRAY: i32 = 6;
+let NATIVE_PIPELINE_TRIANGLE: i32 = 1;
+let NATIVE_PIPELINE_COMPUTE_NOOP: i32 = 2;
+let NATIVE_PIPELINE_MESH_TEXTURED: i32 = 3;
+let NATIVE_PIPELINE_POST: i32 = 4;
+let NATIVE_PIPELINE_INTERLEAVE: i32 = 5;
 
 struct QueueSerial {
     queue: i32 = QUEUE_GRAPHICS,
@@ -420,7 +464,7 @@ fn native_rhi_device(caps: DeviceCaps, backend: i32) -> NativeRhiDevice {
 fn native_queue_available(device: const NativeRhiDevice&, queue: i32) -> bool {
     if queue == QUEUE_GRAPHICS { return true; }
     if queue == QUEUE_COMPUTE { return device.caps.has_async_compute; }
-    if queue == QUEUE_COPY { return device.caps.has_async_compute; }
+    if queue == QUEUE_COPY { return false; }
     false
 }
 
@@ -434,7 +478,14 @@ fn native_heap_allowed(device: const NativeRhiDevice&, size: i64, alignment: i64
 }
 
 fn native_descriptor_allowed(device: const NativeRhiDevice&, capacity: i32) -> bool {
+    if device.backend == BACKEND_D3D12 || device.backend == BACKEND_VULKAN { return native_table_capacity_valid(capacity); }
     device.caps.has_bindless && capacity > 0
+}
+
+fn native_table_capacity_valid(capacity: i32) -> bool
+    ensures exact_capacity: result == (capacity >= 3 && capacity <= 4096)
+{
+    capacity >= 3 && capacity <= 4096
 }
 
 fn native_rhi_fallback(caps: DeviceCaps) -> NativeRhiDevice {
@@ -995,16 +1046,76 @@ fn caps() -> DeviceCaps {
     get_caps_into(c);
     c
 }
-// The current package backend is SDL_GPU. Native adapters must return their
-// own backend kind only after operations and capability probes are real.
+// This identity reports a live native adapter and its independently probed
+// swapchain. KX keeps rhi_native_frame_path disabled until native scene draw
+// encoders own the complete frame as well.
 extern fn backend_kind() -> i32 = "k_gfx_backend_kind";
+extern fn native_next_serial_raw() -> i64 = "k_gfx_native_next_serial";
 extern fn native_operation_supported_raw(operation: i32) -> bool = "k_gfx_native_operation_supported";
 extern fn native_queue_submit_raw(queue: i32, wait_serial: i64, signal_serial: i64) -> i32 = "k_gfx_native_queue_submit";
 extern fn native_fence_wait_raw(queue: i32, serial: i64) -> i32 = "k_gfx_native_fence_wait";
 extern fn native_heap_create_raw(size: i64, alignment: i64) -> u32 = "k_gfx_native_heap_create";
+extern fn native_heap_release_raw(heap: u32) -> bool = "k_gfx_native_heap_release";
 extern fn native_descriptor_table_create_raw(capacity: i32) -> u32 = "k_gfx_native_descriptor_table_create";
+extern fn native_descriptor_table_release_raw(table: u32) -> bool = "k_gfx_native_descriptor_table_release";
+extern fn native_command_begin_raw(queue: i32, wait_serial: i64, signal_serial: i64, owner: i64) -> i32 = "k_gfx_native_command_begin";
+extern fn native_render_encoder_begin_raw(resource: u32, owner: i64) -> i32 = "k_gfx_native_render_encoder_begin";
+extern fn native_render_encoder_begin_depth_raw(color: u32, depth: u32, owner: i64) -> i32 = "k_gfx_native_render_encoder_begin_depth";
+extern fn native_compute_encoder_begin_raw(owner: i64) -> i32 = "k_gfx_native_compute_encoder_begin";
+extern fn native_encoder_end_raw() -> i32 = "k_gfx_native_encoder_end";
+extern fn native_command_end_raw() -> i32 = "k_gfx_native_command_end";
+extern fn native_command_abort_raw() = "k_gfx_native_command_abort";
+extern fn native_owner_acquire_raw(owner: i64) -> i32 = "k_gfx_native_owner_acquire";
+extern fn native_owner_release_raw(owner: i64) -> i32 = "k_gfx_native_owner_release";
+extern fn native_resource_create_raw(kind: i32, size: i64, owner: i64) -> u32 = "k_gfx_native_resource_create";
+extern fn native_texture_create_raw(width: i32, height: i32, owner: i64) -> u32 = "k_gfx_native_texture_create";
+extern fn native_texture_array_create_raw(width: i32, height: i32, layers: i32, owner: i64) -> u32 = "k_gfx_native_texture_array_create";
+extern fn native_texture_array_create_ex_raw(width: i32, height: i32, layers: i32, mips: i32, srgb: i32, owner: i64) -> u32 = "k_gfx_native_texture_array_create_ex";
+extern fn native_texture_array_create_image_raw(data: const u8[:], layers: i32, mips: i32, srgb: i32, owner: i64) -> u32 = "k_gfx_native_texture_array_create_image";
+extern fn native_depth_create_raw(width: i32, height: i32, owner: i64) -> u32 = "k_gfx_native_depth_create";
+extern fn native_bind_interleave_raw(left: u32, right: u32, output: u32, owner: i64) -> i32 = "k_gfx_native_bind_interleave";
+extern fn native_resource_readback_raw(resource: u32, data: u8[:], owner: i64) -> i32 = "k_gfx_native_resource_readback";
+extern fn native_resource_upload_raw(resource: u32, offset: i64, data: const u8[:], owner: i64) -> i32 = "k_gfx_native_resource_upload";
+extern fn native_texture_upload_raw(resource: u32, data: const u8[:], owner: i64) -> i32 = "k_gfx_native_texture_upload";
+extern fn native_texture_array_upload_raw(resource: u32, layer: i32, data: const u8[:], owner: i64) -> i32 = "k_gfx_native_texture_array_upload";
+extern fn native_texture_array_upload_image_raw(resource: u32, layer: i32, data: const u8[:], owner: i64) -> i32 = "k_gfx_native_texture_array_upload_image";
+extern fn native_texture_array_upload_image_ex_raw(resource: u32, layer: i32, data: const u8[:], generate_mips: i32, owner: i64) -> i32 = "k_gfx_native_texture_array_upload_image_ex";
+extern fn native_resource_info_raw(resource: u32, field: i32) -> i32 = "k_gfx_native_resource_info";
+extern fn native_resource_use_raw(resource: u32, owner: i64) -> i32 = "k_gfx_native_resource_use";
+extern fn native_resource_release_raw(resource: u32, owner: i64) -> bool = "k_gfx_native_resource_release";
+extern fn native_sampler_create_raw(min_filter: i32, mag_filter: i32, mip_filter: i32, wrap_u: i32, wrap_v: i32, max_anisotropy: f32, owner: i64) -> u32 = "k_gfx_native_sampler_create";
+extern fn native_sampler_release_raw(sampler: u32, owner: i64) -> bool = "k_gfx_native_sampler_release";
+extern fn native_pipeline_create_raw(kind: i32, owner: i64) -> u32 = "k_gfx_native_pipeline_create";
+extern fn native_pipeline_release_raw(pipeline: u32, owner: i64) -> bool = "k_gfx_native_pipeline_release";
+extern fn native_draw_raw(pipeline: u32, vertex_buffer: u32, vertex_count: i32, instance_count: i32, owner: i64) -> i32 = "k_gfx_native_draw";
+extern fn native_draw_range_raw(pipeline: u32, vertex_buffer: u32, vertex_offset: i32, vertex_count: i32, instance_count: i32, owner: i64) -> i32 = "k_gfx_native_draw_range";
+// Pass a single pointer across the JIT/C boundary. The owner remains 64-bit
+// even on targets that spill the trailing scalar arguments to the stack.
+struct NativeIndexedDrawDesc {
+    pipeline: u32,
+    vertex_buffer: u32,
+    index_buffer: u32,
+    index_offset: i32,
+    index_count: i32,
+    srgb_texture: u32,
+    linear_texture: u32,
+    material: u32,
+    sampler: u32,
+    material_slot: i32,
+    owner: i64,
+}
+extern fn native_indexed_draw_raw(draw: const NativeIndexedDrawDesc&) -> i32 = "k_gfx_native_indexed_draw";
+extern fn native_draw_post_raw(pipeline: u32, texture: u32, material: u32, owner: i64) -> i32 = "k_gfx_native_draw_post";
+extern fn native_dispatch_raw(pipeline: u32, x: i32, y: i32, z: i32, owner: i64) -> i32 = "k_gfx_native_dispatch";
+extern fn native_swapchain_available_raw() -> bool = "k_gfx_native_swapchain_available";
+extern fn native_swapchain_acquire_raw(width: i32, height: i32, owner: i64) -> u32 = "k_gfx_native_swapchain_acquire";
+extern fn native_swapchain_present_raw(resource: u32, owner: i64) -> bool = "k_gfx_native_swapchain_present";
+extern fn native_recover_raw(width: i32, height: i32) -> bool = "k_gfx_native_recover";
+extern fn native_failure_code() -> i32 = "k_gfx_native_failure_code";
+extern fn native_failure_count() -> i64 = "k_gfx_native_failure_count";
+extern fn native_failure_clear() = "k_gfx_native_failure_clear";
 fn native_operation_supported(operation: i32) -> bool {
-    if operation < NATIVE_OP_QUEUE_SUBMIT || operation > NATIVE_OP_BINDLESS_TABLE { return false; }
+    if operation < NATIVE_OP_QUEUE_SUBMIT || operation > NATIVE_OP_DESCRIPTOR_TABLE { return false; }
     native_operation_supported_raw(operation)
 }
 fn native_queue_submit(device: const NativeRhiDevice&, queue: i32,
@@ -1012,6 +1123,10 @@ fn native_queue_submit(device: const NativeRhiDevice&, queue: i32,
     if !native_submit_allowed(device, queue, wait_serial, signal_serial) { return RHI_UNSUPPORTED; }
     if !native_operation_supported(NATIVE_OP_QUEUE_SUBMIT) { return RHI_UNSUPPORTED; }
     native_queue_submit_raw(queue, wait_serial, signal_serial)
+}
+fn native_next_serial(device: const NativeRhiDevice&) -> i64 {
+    if device.backend == BACKEND_SDL_GPU { return 0; }
+    native_next_serial_raw()
 }
 fn native_fence_wait(device: const NativeRhiDevice&, queue: i32, serial: i64) -> i32 {
     if !native_queue_available(device, queue) || serial < 0 { return RHI_INVALID; }
@@ -1024,11 +1139,286 @@ fn native_heap_create(device: const NativeRhiDevice&, size: i64, alignment: i64)
     }
     NativeHeap { id: native_heap_create_raw(size, alignment), size: size, alignment: alignment, aliasing: true }
 }
+fn native_heap_release(device: const NativeRhiDevice&, heap: NativeHeap) -> bool {
+    if device.backend == BACKEND_SDL_GPU || heap.id == 0 { return false; }
+    native_heap_release_raw(heap.id)
+}
 fn native_descriptor_table_create(device: const NativeRhiDevice&, capacity: i32) -> NativeDescriptorTable {
-    if !native_descriptor_allowed(device, capacity) || !native_operation_supported(NATIVE_OP_BINDLESS_TABLE) {
+    if !native_descriptor_allowed(device, capacity) || !native_operation_supported(NATIVE_OP_DESCRIPTOR_TABLE) {
         return NativeDescriptorTable {};
     }
-    NativeDescriptorTable { id: native_descriptor_table_create_raw(capacity), capacity: capacity, generation: 1, bindless: true }
+    let id = native_descriptor_table_create_raw(capacity);
+    if id == 0 { return NativeDescriptorTable {}; }
+    NativeDescriptorTable { id: id, capacity: capacity, generation: 1, bindless: device.caps.has_bindless }
+}
+fn native_descriptor_table_release(device: const NativeRhiDevice&, table: NativeDescriptorTable) -> bool {
+    if device.backend == BACKEND_SDL_GPU || table.id == 0 || !native_operation_supported(NATIVE_OP_DESCRIPTOR_TABLE) {
+        return false;
+    }
+    native_descriptor_table_release_raw(table.id)
+}
+
+// The native Metal command stream is an explicitly separate submission path.
+// It never consumes SDL_GPU handles. A non-zero owner token identifies one
+// native resource domain and is checked at every encoder/resource boundary.
+fn native_command_begin(device: const NativeRhiDevice&, queue: i32,
+                        wait_serial: i64, signal_serial: i64, owner: i64) -> i32 {
+    if device.backend == BACKEND_SDL_GPU || owner <= 0 ||
+       !native_submit_allowed(device, queue, wait_serial, signal_serial) ||
+       !native_operation_supported(NATIVE_OP_COMMAND_BUFFER) { return RHI_UNSUPPORTED; }
+    native_command_begin_raw(queue, wait_serial, signal_serial, owner)
+}
+fn native_render_encoder_begin(device: const NativeRhiDevice&, resource: u32, owner: i64) -> i32 {
+    if device.backend == BACKEND_SDL_GPU || resource == 0 || owner <= 0 ||
+       !native_operation_supported(NATIVE_OP_RENDER_ENCODER) { return RHI_UNSUPPORTED; }
+    native_render_encoder_begin_raw(resource, owner)
+}
+fn native_render_encoder_begin_depth(device: const NativeRhiDevice&, color: u32, depth: u32, owner: i64) -> i32 {
+    if device.backend == BACKEND_SDL_GPU || color == 0 || depth == 0 || owner <= 0 ||
+       !native_operation_supported(NATIVE_OP_RENDER_ENCODER) ||
+       !native_operation_supported(NATIVE_OP_DEPTH_ATTACHMENT) { return RHI_UNSUPPORTED; }
+    native_render_encoder_begin_depth_raw(color, depth, owner)
+}
+fn native_compute_encoder_begin(device: const NativeRhiDevice&, owner: i64) -> i32 {
+    if device.backend == BACKEND_SDL_GPU || owner <= 0 ||
+       !native_operation_supported(NATIVE_OP_COMPUTE_ENCODER) { return RHI_UNSUPPORTED; }
+    native_compute_encoder_begin_raw(owner)
+}
+fn native_encoder_end(device: const NativeRhiDevice&) -> i32 {
+    if device.backend == BACKEND_SDL_GPU { return RHI_UNSUPPORTED; }
+    native_encoder_end_raw()
+}
+fn native_command_end(device: const NativeRhiDevice&) -> i32 {
+    if device.backend == BACKEND_SDL_GPU { return RHI_UNSUPPORTED; }
+    native_command_end_raw()
+}
+fn native_command_abort(device: const NativeRhiDevice&) {
+    if device.backend != BACKEND_SDL_GPU { native_command_abort_raw(); }
+}
+fn native_owner_acquire(device: const NativeRhiDevice&, owner: i64) -> i32 {
+    if device.backend == BACKEND_SDL_GPU || owner <= 0 { return RHI_UNSUPPORTED; }
+    native_owner_acquire_raw(owner)
+}
+fn native_owner_release(device: const NativeRhiDevice&, owner: i64) -> i32 {
+    if device.backend == BACKEND_SDL_GPU || owner <= 0 { return RHI_UNSUPPORTED; }
+    native_owner_release_raw(owner)
+}
+fn native_resource_create(device: const NativeRhiDevice&, kind: i32, size: i64, owner: i64) -> u32 {
+    if device.backend == BACKEND_SDL_GPU || owner <= 0 || size <= 0 ||
+       (kind != NATIVE_RESOURCE_BUFFER && kind != NATIVE_RESOURCE_TEXTURE &&
+        kind != NATIVE_RESOURCE_INDEX_BUFFER && kind != NATIVE_RESOURCE_MATERIAL_BUFFER) ||
+       !native_operation_supported(NATIVE_OP_RESOURCE_OWNERSHIP) { return 0; }
+    native_resource_create_raw(kind, size, owner)
+}
+fn native_texture_create(device: const NativeRhiDevice&, width: i32, height: i32, owner: i64) -> u32 {
+    if device.backend == BACKEND_SDL_GPU || width <= 0 || height <= 0 || owner <= 0 ||
+       !native_operation_supported(NATIVE_OP_RESOURCE_OWNERSHIP) { return 0; }
+    native_texture_create_raw(width, height, owner)
+}
+fn native_texture_array_create(device: const NativeRhiDevice&, width: i32, height: i32,
+                               layers: i32, owner: i64) -> u32 {
+    if device.backend == BACKEND_SDL_GPU || width <= 0 || height <= 0 || layers <= 0 || owner <= 0 ||
+       !native_operation_supported(NATIVE_OP_TEXTURE_ARRAY) { return 0; }
+    native_texture_array_create_raw(width, height, layers, owner)
+}
+fn native_texture_array_create_ex(device: const NativeRhiDevice&, width: i32, height: i32,
+                                  layers: i32, mips: i32, srgb: bool, owner: i64) -> u32 {
+    if device.backend == BACKEND_SDL_GPU || width <= 0 || height <= 0 || layers <= 0 ||
+       mips < 0 || owner <= 0 || !native_operation_supported(NATIVE_OP_TEXTURE_ARRAY) { return 0; }
+    native_texture_array_create_ex_raw(width, height, layers, mips, if srgb { 1 } else { 0 }, owner)
+}
+fn native_texture_array_create_image(device: const NativeRhiDevice&, data: const u8[:],
+                                     layers: i32, mips: i32, srgb: bool, owner: i64) -> u32 {
+    if device.backend == BACKEND_SDL_GPU || data.len <= 0 || layers <= 0 || mips < 0 || owner <= 0 ||
+       !native_operation_supported(NATIVE_OP_TEXTURE_ARRAY_IMAGE) { return 0; }
+    native_texture_array_create_image_raw(data, layers, mips, if srgb { 1 } else { 0 }, owner)
+}
+fn native_depth_create(device: const NativeRhiDevice&, width: i32, height: i32, owner: i64) -> u32 {
+    if device.backend == BACKEND_SDL_GPU || width <= 0 || height <= 0 || owner <= 0 ||
+       !native_operation_supported(NATIVE_OP_DEPTH_ATTACHMENT) { return 0; }
+    native_depth_create_raw(width, height, owner)
+}
+// Two equally long streams of u32 words, one interleaved output. Dispatch
+// ceil(output_words / 32) groups and wait for the timeline before readback.
+fn native_bind_interleave(device: const NativeRhiDevice&, left: u32, right: u32, output: u32, owner: i64) -> i32 {
+    if device.backend != BACKEND_VULKAN || !native_operation_supported(NATIVE_OP_DESCRIPTOR_TABLE) {
+        return RHI_UNSUPPORTED;
+    }
+    if owner <= 0 || left == 0 || right == 0 || output == 0 || output == left || output == right {
+        return RHI_INVALID;
+    }
+    native_bind_interleave_raw(left, right, output, owner)
+}
+fn native_resource_readback(device: const NativeRhiDevice&, resource: u32, data: u8[:], owner: i64) -> i32 {
+    if device.backend != BACKEND_VULKAN || !native_operation_supported(NATIVE_OP_RESOURCE_OWNERSHIP) {
+        return RHI_UNSUPPORTED;
+    }
+    if owner <= 0 || resource == 0 || data.len == 0 { return RHI_INVALID; }
+    native_resource_readback_raw(resource, data, owner)
+}
+fn native_resource_use(device: const NativeRhiDevice&, resource: u32, owner: i64) -> i32 {
+    if device.backend == BACKEND_SDL_GPU || resource == 0 || owner <= 0 ||
+       !native_operation_supported(NATIVE_OP_RESOURCE_OWNERSHIP) { return RHI_UNSUPPORTED; }
+    native_resource_use_raw(resource, owner)
+}
+fn native_resource_upload(device: const NativeRhiDevice&, resource: u32, offset: i64,
+                          data: const u8[:], owner: i64) -> i32 {
+    if device.backend == BACKEND_SDL_GPU || resource == 0 || owner <= 0 || offset < 0 ||
+       !native_operation_supported(NATIVE_OP_RESOURCE_OWNERSHIP) { return RHI_UNSUPPORTED; }
+    native_resource_upload_raw(resource, offset, data, owner)
+}
+fn native_texture_upload(device: const NativeRhiDevice&, resource: u32,
+                         data: const u8[:], owner: i64) -> i32 {
+    if device.backend == BACKEND_SDL_GPU || resource == 0 || owner <= 0 ||
+       !native_operation_supported(NATIVE_OP_TEXTURE_UPLOAD) { return RHI_UNSUPPORTED; }
+    native_texture_upload_raw(resource, data, owner)
+}
+fn native_texture_array_upload(device: const NativeRhiDevice&, resource: u32, layer: i32,
+                               data: const u8[:], owner: i64) -> i32 {
+    if device.backend == BACKEND_SDL_GPU || resource == 0 || layer < 0 || owner <= 0 ||
+       !native_operation_supported(NATIVE_OP_TEXTURE_ARRAY) { return RHI_UNSUPPORTED; }
+    native_texture_array_upload_raw(resource, layer, data, owner)
+}
+fn native_texture_array_upload_image(device: const NativeRhiDevice&, resource: u32, layer: i32,
+                                     data: const u8[:], owner: i64) -> i32 {
+    if device.backend == BACKEND_SDL_GPU || resource == 0 || layer < 0 || data.len <= 0 || owner <= 0 ||
+       !native_operation_supported(NATIVE_OP_TEXTURE_ARRAY_IMAGE) { return RHI_UNSUPPORTED; }
+    native_texture_array_upload_image_raw(resource, layer, data, owner)
+}
+fn native_texture_array_upload_image_ex(device: const NativeRhiDevice&, resource: u32, layer: i32,
+                                        data: const u8[:], generate_mips: bool, owner: i64) -> i32 {
+    if device.backend == BACKEND_SDL_GPU || resource == 0 || layer < 0 || data.len <= 0 || owner <= 0 ||
+       !native_operation_supported(NATIVE_OP_TEXTURE_ARRAY_IMAGE) { return RHI_UNSUPPORTED; }
+    native_texture_array_upload_image_ex_raw(resource, layer, data, if generate_mips { 1 } else { 0 }, owner)
+}
+fn native_resource_info(device: const NativeRhiDevice&, resource: u32, field: i32) -> i32 {
+    if device.backend == BACKEND_SDL_GPU || resource == 0 || field < NATIVE_RESOURCE_INFO_WIDTH ||
+       field > NATIVE_RESOURCE_INFO_SRGB { return 0; }
+    native_resource_info_raw(resource, field)
+}
+fn native_resource_release(device: const NativeRhiDevice&, resource: u32, owner: i64) -> bool {
+    if device.backend == BACKEND_SDL_GPU || resource == 0 || owner <= 0 ||
+       !native_operation_supported(NATIVE_OP_RESOURCE_OWNERSHIP) { return false; }
+    native_resource_release_raw(resource, owner)
+}
+fn native_sampler_create(device: const NativeRhiDevice&, desc: const SamplerDesc&, owner: i64) -> u32 {
+    if device.backend == BACKEND_SDL_GPU || owner <= 0 || desc.min_filter < NEAREST ||
+       desc.min_filter > LINEAR || desc.mag_filter < NEAREST || desc.mag_filter > LINEAR ||
+       desc.mip_filter < NEAREST || desc.mip_filter > LINEAR || desc.wrap_u < REPEAT ||
+       desc.wrap_u > CLAMP || desc.wrap_v < REPEAT || desc.wrap_v > CLAMP ||
+       !native_operation_supported(NATIVE_OP_SAMPLER) { return 0; }
+    native_sampler_create_raw(desc.min_filter, desc.mag_filter, desc.mip_filter,
+                              desc.wrap_u, desc.wrap_v, desc.max_anisotropy, owner)
+}
+fn native_sampler_release(device: const NativeRhiDevice&, sampler: u32, owner: i64) -> bool {
+    if device.backend == BACKEND_SDL_GPU || sampler == 0 || owner <= 0 { return false; }
+    native_sampler_release_raw(sampler, owner)
+}
+fn native_pipeline_operation(kind: i32) -> i32
+    requires valid_kind: kind == NATIVE_PIPELINE_INTERLEAVE || kind == NATIVE_PIPELINE_TRIANGLE || kind == NATIVE_PIPELINE_COMPUTE_NOOP ||
+                         kind == NATIVE_PIPELINE_MESH_TEXTURED || kind == NATIVE_PIPELINE_POST
+    ensures render_mapping: (kind == NATIVE_PIPELINE_TRIANGLE || kind == NATIVE_PIPELINE_MESH_TEXTURED || kind == NATIVE_PIPELINE_POST) == (result == NATIVE_OP_RENDER_ENCODER)
+    ensures compute_mapping: (kind == NATIVE_PIPELINE_COMPUTE_NOOP || kind == NATIVE_PIPELINE_INTERLEAVE) == (result == NATIVE_OP_COMPUTE_ENCODER)
+{
+    if kind == NATIVE_PIPELINE_TRIANGLE || kind == NATIVE_PIPELINE_MESH_TEXTURED || kind == NATIVE_PIPELINE_POST {
+        return NATIVE_OP_RENDER_ENCODER;
+    }
+    return NATIVE_OP_COMPUTE_ENCODER;
+}
+
+fn native_pipeline_create(device: const NativeRhiDevice&, kind: i32, owner: i64) -> u32 {
+    if device.backend == BACKEND_SDL_GPU || owner <= 0 ||
+       (kind != NATIVE_PIPELINE_TRIANGLE && kind != NATIVE_PIPELINE_COMPUTE_NOOP &&
+        kind != NATIVE_PIPELINE_MESH_TEXTURED && kind != NATIVE_PIPELINE_POST && kind != NATIVE_PIPELINE_INTERLEAVE) { return 0; }
+    if kind == NATIVE_PIPELINE_INTERLEAVE && device.backend != BACKEND_VULKAN { return 0; }
+    if device.backend == BACKEND_VULKAN && kind != NATIVE_PIPELINE_INTERLEAVE &&
+       !native_operation_supported(NATIVE_OP_RENDER_ENCODER) { return 0; }
+    let operation = native_pipeline_operation(kind);
+    if !native_operation_supported(operation) { return 0; }
+    native_pipeline_create_raw(kind, owner)
+}
+fn native_pipeline_release(device: const NativeRhiDevice&, pipeline: u32, owner: i64) -> bool {
+    if device.backend == BACKEND_SDL_GPU || pipeline == 0 || owner <= 0 { return false; }
+    native_pipeline_release_raw(pipeline, owner)
+}
+fn native_draw(device: const NativeRhiDevice&, pipeline: u32, vertex_buffer: u32,
+               vertex_count: i32, instance_count: i32, owner: i64) -> i32 {
+    if device.backend == BACKEND_SDL_GPU || pipeline == 0 || vertex_buffer == 0 ||
+       vertex_count <= 0 || instance_count <= 0 || owner <= 0 { return RHI_UNSUPPORTED; }
+    native_draw_raw(pipeline, vertex_buffer, vertex_count, instance_count, owner)
+}
+fn native_draw_range(device: const NativeRhiDevice&, pipeline: u32, vertex_buffer: u32,
+                     vertex_offset: i32, vertex_count: i32, instance_count: i32,
+                     owner: i64) -> i32 {
+    if device.backend == BACKEND_SDL_GPU || pipeline == 0 || vertex_buffer == 0 ||
+       vertex_offset < 0 || vertex_count <= 0 || instance_count <= 0 || owner <= 0 {
+        return RHI_UNSUPPORTED;
+    }
+    native_draw_range_raw(pipeline, vertex_buffer, vertex_offset, vertex_count, instance_count, owner)
+}
+fn native_draw_indexed(device: const NativeRhiDevice&, pipeline: u32, vertex_buffer: u32,
+                       index_buffer: u32, index_offset: i32, index_count: i32,
+                       texture: u32, material: u32, material_slot: i32, owner: i64) -> i32 {
+    if device.backend == BACKEND_SDL_GPU || pipeline == 0 || vertex_buffer == 0 ||
+       index_buffer == 0 || texture == 0 || material == 0 || index_offset < 0 ||
+       index_count <= 0 || material_slot < 0 || owner <= 0 || !native_operation_supported(NATIVE_OP_INDEXED_DRAW) {
+        return RHI_UNSUPPORTED;
+    }
+    let draw = NativeIndexedDrawDesc {
+        pipeline: pipeline, vertex_buffer: vertex_buffer, index_buffer: index_buffer,
+        index_offset: index_offset, index_count: index_count, srgb_texture: texture,
+        linear_texture: texture, material: material, sampler: 0,
+        material_slot: material_slot, owner: owner,
+    };
+    native_indexed_draw_raw(draw)
+}
+fn native_draw_indexed_textures(device: const NativeRhiDevice&, pipeline: u32, vertex_buffer: u32,
+                                index_buffer: u32, index_offset: i32, index_count: i32,
+                                srgb_texture: u32, linear_texture: u32, material: u32,
+                                sampler: u32, material_slot: i32, owner: i64) -> i32 {
+    if device.backend == BACKEND_SDL_GPU || pipeline == 0 || vertex_buffer == 0 || index_buffer == 0 ||
+       srgb_texture == 0 || linear_texture == 0 || material == 0 || sampler == 0 || index_offset < 0 ||
+       index_count <= 0 || material_slot < 0 || owner <= 0 || !native_operation_supported(NATIVE_OP_INDEXED_DRAW) {
+        return RHI_UNSUPPORTED;
+    }
+    let draw = NativeIndexedDrawDesc {
+        pipeline: pipeline, vertex_buffer: vertex_buffer, index_buffer: index_buffer,
+        index_offset: index_offset, index_count: index_count, srgb_texture: srgb_texture,
+        linear_texture: linear_texture, material: material, sampler: sampler,
+        material_slot: material_slot, owner: owner,
+    };
+    native_indexed_draw_raw(draw)
+}
+fn native_draw_post(device: const NativeRhiDevice&, pipeline: u32, texture: u32,
+                    material: u32, owner: i64) -> i32 {
+    if device.backend == BACKEND_SDL_GPU || pipeline == 0 || texture == 0 ||
+       material == 0 || owner <= 0 || !native_operation_supported(NATIVE_OP_POST_PROCESS) {
+        return RHI_UNSUPPORTED;
+    }
+    native_draw_post_raw(pipeline, texture, material, owner)
+}
+fn native_dispatch(device: const NativeRhiDevice&, pipeline: u32,
+                   x: i32, y: i32, z: i32, owner: i64) -> i32 {
+    if device.backend == BACKEND_SDL_GPU || pipeline == 0 || x <= 0 || y <= 0 || z <= 0 || owner <= 0 {
+        return RHI_UNSUPPORTED;
+    }
+    native_dispatch_raw(pipeline, x, y, z, owner)
+}
+fn native_swapchain_available(device: const NativeRhiDevice&) -> bool {
+    device.backend != BACKEND_SDL_GPU &&
+    native_operation_supported(NATIVE_OP_SWAPCHAIN) && native_swapchain_available_raw()
+}
+fn native_swapchain_acquire(device: const NativeRhiDevice&, width: i32, height: i32, owner: i64) -> u32 {
+    if !native_swapchain_available(device) || width < 1 || height < 1 || owner <= 0 { return 0; }
+    native_swapchain_acquire_raw(width, height, owner)
+}
+fn native_swapchain_present(device: const NativeRhiDevice&, resource: u32, owner: i64) -> bool {
+    if !native_swapchain_available(device) || resource == 0 || owner <= 0 { return false; }
+    native_swapchain_present_raw(resource, owner)
+}
+fn native_recover(device: const NativeRhiDevice&, width: i32, height: i32) -> bool {
+    if device.backend == BACKEND_SDL_GPU || width < 1 || height < 1 { return false; }
+    native_recover_raw(width, height)
 }
 extern fn swapchain_is_hdr() -> bool = "k_gfx_swapchain_is_hdr";
 extern fn begin_copy_batch() -> bool = "k_gfx_begin_copy_batch";

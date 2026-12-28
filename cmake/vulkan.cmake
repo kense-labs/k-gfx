@@ -1,0 +1,28 @@
+find_package(Vulkan 1.2 REQUIRED)
+find_program(K_GFX_GLSLANG glslangValidator REQUIRED)
+find_program(K_GFX_SPIRV_VAL spirv-val REQUIRED)
+function(k_gfx_shader target shader name)
+    set(spv "${CMAKE_CURRENT_BINARY_DIR}/${name}.spv")
+    set(header "${CMAKE_CURRENT_BINARY_DIR}/${name}_spv.h")
+    add_custom_command(OUTPUT "${header}" BYPRODUCTS "${spv}"
+        COMMAND "${K_GFX_GLSLANG}" -V --target-env vulkan1.2 -o "${spv}" "${shader}"
+        COMMAND "${K_GFX_SPIRV_VAL}" --target-env vulkan1.2 "${spv}"
+        COMMAND "${CMAKE_COMMAND}" "-DINPUT=${spv}" "-DOUTPUT=${header}" "-DNAME=${name}" -P "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/spirv_header.cmake"
+        DEPENDS "${shader}" "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/spirv_header.cmake" VERBATIM)
+    target_sources(${target} PRIVATE "${header}")
+endfunction()
+function(k_gfx_vulkan target)
+    set(src "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../src/gfx")
+    k_gfx_shader(${target} "${src}/interleave.comp" interleave)
+    if(target STREQUAL "k_gfx" AND Vulkan_VERSION VERSION_GREATER_EQUAL "1.3")
+        foreach(shader mesh.vert mesh.frag triangle.vert triangle.frag post.vert post.frag noop.comp)
+            string(REPLACE "." "_" name "${shader}")
+            k_gfx_shader(${target} "${src}/vulkan/${shader}" "${name}")
+        endforeach()
+        target_compile_definitions(${target} PRIVATE K_GFX_VULKAN_FRAME)
+    endif()
+    target_sources(${target} PRIVATE "${src}/gfx_native_vulkan.c")
+    target_include_directories(${target} PRIVATE "${src}" "${CMAKE_CURRENT_BINARY_DIR}")
+    target_compile_definitions(${target} PRIVATE K_GFX_VULKAN)
+    target_link_libraries(${target} PUBLIC Vulkan::Vulkan)
+endfunction()

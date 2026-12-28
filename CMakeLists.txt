@@ -10,6 +10,14 @@
 cmake_minimum_required(VERSION 3.20)
 project(k_gfx_package C)
 
+# The portable layer remains C on every platform.  macOS adds one small
+# Objective-C adapter for the native Metal queue/fence/heap contract and
+# Windows adds an isolated Direct3D 12 adapter. Both are separate from
+# SDL_GPU, so an incomplete native probe leaves the managed path active.
+if(APPLE)
+    enable_language(OBJC)
+endif()
+
 # --- a video backend on Linux ------------------------------------------------
 # SDL's configure does not fail without the X11 and Wayland development
 # headers: it quietly builds an SDL that cannot open a window. Build nothing
@@ -40,15 +48,31 @@ if(WIN32)
     set(gfx_sdl_patch PATCH_COMMAND
         "${CMAKE_COMMAND}" -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/sdl_d3d12_download.cmake")
 endif()
+set(k_sdl_hash d246967187a4f37cc850608dbaf5cff9d1df4d731259903d25539755cdfcc657)
 FetchContent_Declare(k_sdl
     URL https://codeload.github.com/libsdl-org/SDL/tar.gz/fa2c02bb6e21974a89ea9824bc53c9932abe5f9c
-    URL_HASH SHA256=d246967187a4f37cc850608dbaf5cff9d1df4d731259903d25539755cdfcc657
+    URL_HASH SHA256=${k_sdl_hash}
     ${gfx_sdl_patch}
     SOURCE_SUBDIR klang-source-only)
+set(k_nuklear_hash 3760831cb8957fe0208f3af7b16b45d525480afb602dfd39671125077258ef25)
 FetchContent_Declare(k_nuklear
     URL https://codeload.github.com/Immediate-Mode-UI/Nuklear/tar.gz/9f7750296f176e506c2b24ff55bc24495e2db750
-    URL_HASH SHA256=3760831cb8957fe0208f3af7b16b45d525480afb602dfd39671125077258ef25
+    URL_HASH SHA256=${k_nuklear_hash}
     SOURCE_SUBDIR klang-source-only)
+# A new K package digest has an empty build directory even when the
+# standalone CMake build already populated the pinned native sources.
+if(FETCHCONTENT_FULLY_DISCONNECTED AND DEFINED ENV{K_GFX_FETCHCONTENT_CACHE})
+    foreach(dep IN ITEMS k_sdl k_nuklear)
+        set(cache_dir "$ENV{K_GFX_FETCHCONTENT_CACHE}")
+        set(archive "${cache_dir}/${dep}-subbuild/${dep}-populate-prefix/src/archive.tar")
+        file(SHA256 "${archive}" checksum)
+        if(NOT checksum STREQUAL "${${dep}_hash}" OR NOT IS_DIRECTORY "${cache_dir}/${dep}-src")
+            message(FATAL_ERROR "Invalid local FetchContent cache for ${dep}")
+        endif()
+        string(TOUPPER "${dep}" dep_upper)
+        set(FETCHCONTENT_SOURCE_DIR_${dep_upper} "${cache_dir}/${dep}-src")
+    endforeach()
+endif()
 FetchContent_MakeAvailable(k_sdl k_nuklear)
 set_property(DIRECTORY PROPERTY K_PACKAGE_LICENSES
     "sdl\t${k_sdl_SOURCE_DIR}/LICENSE.txt" "nuklear\t${k_nuklear_SOURCE_DIR}/LICENSE")
@@ -77,6 +101,35 @@ add_library(k_gfx STATIC
     src/gfx/gfx_pipeline.c
     src/gfx/gfx_draw.c
 )
+if(APPLE)
+    target_sources(k_gfx PRIVATE src/gfx/gfx_native_metal.m)
+    target_compile_options(k_gfx PRIVATE $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+    target_link_libraries(k_gfx PUBLIC "-framework Metal" "-framework Foundation" "-framework QuartzCore"
+                                      "-framework ImageIO" "-framework CoreGraphics")
+endif()
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    option(K_GFX_ENABLE_VULKAN "Build the native Vulkan compute (1.2) and window (1.3) adapter" ON)
+    if(K_GFX_ENABLE_VULKAN)
+        find_package(Vulkan QUIET)
+        find_program(K_GFX_GLSLANG glslangValidator)
+        find_program(K_GFX_SPIRV_VAL spirv-val)
+        if(Vulkan_FOUND AND K_GFX_GLSLANG AND K_GFX_SPIRV_VAL)
+            include(cmake/vulkan.cmake)
+            k_gfx_vulkan(k_gfx)
+        else()
+            message(WARNING "Vulkan native compute disabled: requires Vulkan headers, loader, glslangValidator and spirv-val")
+        endif()
+    endif()
+endif()
+if(WIN32)
+    target_sources(k_gfx PRIVATE src/gfx/gfx_native_d3d12.c)
+    if(MINGW)
+        target_link_libraries(k_gfx PUBLIC d3dcompiler_47)
+    else()
+        target_link_libraries(k_gfx PUBLIC d3dcompiler)
+    endif()
+    target_link_libraries(k_gfx PUBLIC d3d12 dxgi dxguid windowscodecs shlwapi ole32)
+endif()
 target_link_libraries(k_gfx PUBLIC SDL3::SDL3-static)
 
 # --- the audio layer: the PCM mixer, no window ---------------------------------

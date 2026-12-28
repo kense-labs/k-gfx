@@ -3,6 +3,10 @@
    time, plus the handle tables and error reporting the other files share. */
 
 #include "gfx_internal.h"
+#ifdef K_GFX_VULKAN
+#include "gfx_native_vulkan.h"
+#include <vulkan/vulkan_core.h>
+#endif
 
 #include <stdarg.h>
 #include <stdlib.h>
@@ -175,6 +179,20 @@ static void gfx_init_tables(void) {
 /* --- command buffers ------------------------------------------------------- */
 
 SDL_GPUCommandBuffer *gfx_cmd(void) {
+#if defined(SDL_PLATFORM_APPLE) || defined(_WIN32)
+    if (gfx_metal_command_active()) {
+        gfx_metal_record_failure(K_GFX_NATIVE_FAILURE_ENCODER_CONFLICT);
+        gfx_fail("SDL_GPU submission while a native command is active");
+        return NULL;
+    }
+#endif
+#ifdef K_GFX_VULKAN
+    if (gfx_vk_command_active()) {
+        gfx_vk_record_failure(K_GFX_NATIVE_FAILURE_ENCODER_CONFLICT);
+        gfx_fail("SDL_GPU submission while a Vulkan command is active");
+        return NULL;
+    }
+#endif
     gfx.gpu_work = true;
     if (!gfx.cmd) {
         gfx.cmd = SDL_AcquireGPUCommandBuffer(gfx.dev);
@@ -203,7 +221,9 @@ bool gfx_finish(void) {
     if (!fence) return gfx_sdl_fail("submitting commands");
     bool ok = SDL_WaitForGPUFences(gfx.dev, true, &fence, 1);
     SDL_ReleaseGPUFence(gfx.dev, fence);
-    return ok || gfx_sdl_fail("waiting for the GPU");
+    if (!ok) return gfx_sdl_fail("waiting for the GPU");
+    gfx_staging_retire();
+    return true;
 }
 
 void k_gfx_flush(void) {
@@ -407,6 +427,8 @@ static bool gfx_start_window_only(bool windowed, k_gfx_bytes title, int64_t widt
         if (flags & K_GFX_WINDOW_FULLSCREEN) wf |= SDL_WINDOW_FULLSCREEN;
 #ifdef SDL_PLATFORM_APPLE
         wf |= SDL_WINDOW_METAL;
+#elif defined(K_GFX_VULKAN_FRAME)
+        wf |= SDL_WINDOW_VULKAN;
 #endif
         gfx.window = gfx_cov_fi("pkg.gfx.winonly_win") ? NULL
                    : SDL_CreateWindow(gfx_cstr(title, buf, sizeof buf), (int)width, (int)height, wf);
@@ -456,6 +478,30 @@ static bool gfx_start_window_only(bool windowed, k_gfx_bytes title, int64_t widt
         SDL_GetWindowSizeInPixels(gfx.window, &gfx.width, &gfx.height);
         gfx_update_input_scale();
         gfx_seed_mouse();
+#ifdef SDL_PLATFORM_APPLE
+        /* WINDOW_ONLY gives the native adapter exclusive ownership of the
+           drawable. SDL_GPU is absent on this path, so the Metal swapchain
+           cannot be mixed with a managed SDL submission. */
+        if (gfx_metal_init() && gfx.native)
+            (void)gfx_metal_attach_layer(gfx.native, gfx.width, gfx.height);
+#endif
+#ifdef _WIN32
+        /* The native D3D12 stream also owns WINDOW_ONLY's HWND exclusively.
+           If its live queue/fence/swapchain probe fails, backend_kind remains
+           SDL_GPU and callers stay on the fail-closed fallback. */
+        if (gfx_d3d12_init() && gfx.native)
+            (void)gfx_d3d12_attach_layer(gfx.native, gfx.width, gfx.height);
+#elif defined(K_GFX_VULKAN)
+#ifdef K_GFX_VULKAN_FRAME
+        if (!gfx_vk_init_window(gfx.window)) {
+            gfx_fail("Vulkan WINDOW_ONLY frame probe failed");
+            k_gfx_close();
+            return false;
+        }
+#else
+        (void)gfx_vk_init();
+#endif
+#endif
     }
     gfx.focused = !gfx.window || (SDL_GetWindowFlags(gfx.window) & SDL_WINDOW_INPUT_FOCUS) != 0;
     gfx.cursor_visible = true;
@@ -551,6 +597,11 @@ static bool gfx_start(bool windowed, k_gfx_bytes title, int64_t width, int64_t h
        may use clip distances, so they stay on where the GPU has them; a device
        without them (Mali's Vulkan) gets a second try. */
     SDL_PropertiesID props = SDL_CreateProperties();
+#ifdef K_GFX_VULKAN
+    // K's embedded SDL_GPU shaders use SPIR-V 1.3, which needs Vulkan 1.1.
+    SDL_GPUVulkanOptions options = {.vulkan_api_version = VK_API_VERSION_1_1};
+    SDL_SetPointerProperty(props, SDL_PROP_GPU_DEVICE_CREATE_VULKAN_OPTIONS_POINTER, &options);
+#endif
     SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_SPIRV_BOOLEAN,
                            (formats & SDL_GPU_SHADERFORMAT_SPIRV) != 0);
     SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_MSL_BOOLEAN,
@@ -572,6 +623,25 @@ static bool gfx_start(bool windowed, k_gfx_bytes title, int64_t width, int64_t h
         k_gfx_close();
         return false;
     }
+#ifdef SDL_PLATFORM_APPLE
+    /* SDL owns the render path.  The native adapter is only enabled when SDL
+       actually selected Metal and the adapter completed real object probes. */
+    const char *gpu_driver = SDL_GetGPUDeviceDriver(gfx.dev);
+    if (gpu_driver && strcmp(gpu_driver, "metal") == 0) (void)gfx_metal_init();
+#endif
+#ifdef _WIN32
+    /* D3D12 is an isolated native adapter. SDL_GPU remains the fallback when
+       the Windows device, queues, fences or placement probe cannot complete. */
+    (void)gfx_d3d12_init();
+#elif defined(K_GFX_VULKAN)
+    const char *driver = SDL_GetGPUDeviceDriver(gfx.dev);
+    bool probe_compute = driver && strcmp(driver, "vulkan") == 0;
+#ifdef K_GFX_VULKAN_FRAME
+    const char *swap = SDL_getenv("K_GFX_NATIVE_SWAPCHAIN");
+    if (windowed && swap && SDL_atoi(swap)) probe_compute = false; // Window probe includes compute.
+#endif
+    if (probe_compute) (void)gfx_vk_init();
+#endif
     SDL_GPUShaderFormat have = SDL_GetGPUShaderFormats(gfx.dev) & formats;
     gfx.format = (have & SDL_GPU_SHADERFORMAT_SPIRV) ? SDL_GPU_SHADERFORMAT_SPIRV
                : (have & SDL_GPU_SHADERFORMAT_DXIL) ? SDL_GPU_SHADERFORMAT_DXIL
@@ -579,6 +649,10 @@ static bool gfx_start(bool windowed, k_gfx_bytes title, int64_t width, int64_t h
                : SDL_GPU_SHADERFORMAT_MSL;
     int pw = (int)width, ph = (int)height;
     gfx.window_w = gfx.window_h = gfx.window_pw = gfx.window_ph = 1;
+#if defined(SDL_PLATFORM_APPLE) || defined(_WIN32) || defined(K_GFX_VULKAN_FRAME)
+    const char *native_swap_env = SDL_getenv("K_GFX_NATIVE_SWAPCHAIN");
+    bool want_native_swapchain = native_swap_env && SDL_atoi(native_swap_env);
+#endif
     if (windowed) {
         char buf[512];
         /* The display's every pixel, where some would otherwise draw fewer and
@@ -587,9 +661,38 @@ static bool gfx_start(bool windowed, k_gfx_bytes title, int64_t width, int64_t h
         if (flags & K_GFX_WINDOW_RESIZABLE) wf |= SDL_WINDOW_RESIZABLE;
         if (flags & K_GFX_WINDOW_HIDDEN) wf |= SDL_WINDOW_HIDDEN;
         if (flags & K_GFX_WINDOW_FULLSCREEN) wf |= SDL_WINDOW_FULLSCREEN;
+#ifdef SDL_PLATFORM_APPLE
+        if (want_native_swapchain) wf |= SDL_WINDOW_METAL;
+#elif defined(K_GFX_VULKAN_FRAME)
+        if (want_native_swapchain) wf |= SDL_WINDOW_VULKAN;
+#endif
         gfx.window = SDL_CreateWindow(gfx_cstr(title, buf, sizeof buf), (int)width, (int)height,
                                       wf);
-        if (gfx_cov_fi("pkg.gfx.open_win") || !gfx.window || !SDL_ClaimWindowForGPUDevice(gfx.dev, gfx.window)) {
+#ifdef _WIN32
+        // DXGI permits only one flip-model chain per HWND.
+        if (gfx.window && want_native_swapchain && gfx_d3d12_active()) {
+            void *hwnd = SDL_GetPointerProperty(SDL_GetWindowProperties(gfx.window),
+                                                SDL_PROP_WINDOW_WIN32_HWND_POINTER, NULL);
+            SDL_GetWindowSizeInPixels(gfx.window, &pw, &ph);
+            gfx.native = hwnd;
+            if (!hwnd || !gfx_d3d12_attach_layer(hwnd, pw, ph)) {
+                gfx.native = NULL;
+                gfx_d3d12_record_failure(K_GFX_NATIVE_FAILURE_SWAPCHAIN);
+            }
+        }
+#endif
+#ifdef K_GFX_VULKAN_FRAME
+        if (gfx.window && want_native_swapchain) {
+            gfx.native = gfx.window; // SDL_GPU never claims this window.
+            if (!gfx_vk_init_window(gfx.window)) {
+                gfx_fail("Vulkan native frame probe failed");
+                k_gfx_close();
+                return false;
+            }
+        }
+#endif
+        if (gfx_cov_fi("pkg.gfx.open_win") || !gfx.window ||
+            (!gfx.native && !SDL_ClaimWindowForGPUDevice(gfx.dev, gfx.window))) {
             gfx_sdl_fail("creating the window");
             k_gfx_close();
             return false;
@@ -597,14 +700,14 @@ static bool gfx_start(bool windowed, k_gfx_bytes title, int64_t width, int64_t h
         const char *hdr_env = SDL_getenv("K_GFX_HDR10");
         bool want_hdr = ((flags & K_GFX_HDR10) != 0) || (hdr_env && hdr_env[0] == '1');
         SDL_GPUSwapchainComposition comp = SDL_GPU_SWAPCHAINCOMPOSITION_SDR;
-        if (want_hdr &&
+        if (!gfx.native && want_hdr &&
             SDL_WindowSupportsGPUSwapchainComposition(gfx.dev, gfx.window,
                                                       SDL_GPU_SWAPCHAINCOMPOSITION_HDR10_ST2084)) {
             comp = SDL_GPU_SWAPCHAINCOMPOSITION_HDR10_ST2084;
             gfx.hdr10 = true;
         }
         SDL_GPUPresentMode chosen_mode = SDL_GPU_PRESENTMODE_VSYNC;
-        if (flags & K_GFX_NO_VSYNC) {
+        if (!gfx.native && (flags & K_GFX_NO_VSYNC)) {
             /* Immediate first: full screen, NVIDIA's Vulkan driver holds mailbox
                to the display's refresh. */
             SDL_GPUPresentMode modes[] = { SDL_GPU_PRESENTMODE_IMMEDIATE,
@@ -616,12 +719,22 @@ static bool gfx_start(bool windowed, k_gfx_bytes title, int64_t width, int64_t h
                 }
             }
         }
-        if ((flags & K_GFX_NO_VSYNC) || gfx.hdr10) {
+        if (!gfx.native && ((flags & K_GFX_NO_VSYNC) || gfx.hdr10)) {
             SDL_SetGPUSwapchainParameters(gfx.dev, gfx.window, comp, chosen_mode);
         }
         SDL_GetWindowSizeInPixels(gfx.window, &pw, &ph);
         gfx_update_input_scale();
         gfx_seed_mouse();
+#ifdef SDL_PLATFORM_APPLE
+        if (want_native_swapchain && gfx_metal_active()) {
+            gfx.metal_view = SDL_Metal_CreateView(gfx.window);
+            gfx.native = gfx.metal_view ? SDL_Metal_GetLayer(gfx.metal_view) : NULL;
+            if (gfx.native) {
+                (void)gfx_metal_attach_layer(gfx.native, pw, ph);
+            }
+        }
+#endif
+
     }
     /* Headless programs start focused so their ordinary input loop runs. */
     gfx.focused = !gfx.window || (SDL_GetWindowFlags(gfx.window) & SDL_WINDOW_INPUT_FOCUS) != 0;
@@ -661,9 +774,20 @@ void k_gfx_close(void) {
         gfx_release_pipelines();
         gfx_release_resources();
         gfx_staging_close();
+#if defined(_WIN32) || defined(K_GFX_VULKAN_FRAME)
+        if (!gfx.native)
+#endif
         if (gfx.window) SDL_ReleaseWindowFromGPUDevice(gfx.dev, gfx.window);
         SDL_DestroyGPUDevice(gfx.dev);
     }
+#ifdef SDL_PLATFORM_APPLE
+    gfx_metal_shutdown();
+#endif
+#ifdef _WIN32
+    gfx_d3d12_shutdown();
+#elif defined(K_GFX_VULKAN)
+    gfx_vk_shutdown();
+#endif
     free(gfx.events);
     for (int i = 0; i < gfx.ninjected; i++) SDL_free(gfx.injected[i]);
     free(gfx.injected);
@@ -756,6 +880,9 @@ uint8_t k_gfx_close_requested(void) { return gfx.close_requested; }
    may be missing (a minimized window, or a surface being recreated), in which
    case nothing is shown and it returns false. */
 static bool gfx_present(void) {
+#if defined(_WIN32) || defined(K_GFX_VULKAN_FRAME)
+    if (gfx.native) return false;
+#endif
     SDL_GPUCommandBuffer *cb = gfx_cmd();
     if (!cb) return false;
     SDL_GPUTexture *swap = NULL;
@@ -1171,61 +1298,643 @@ void k_gfx_reset_stats(void) {
 void k_gfx_get_caps(k_gfx_device_caps *out) {
     if (!out) return;
     SDL_zero(*out);
-    if (!gfx.dev) return;
-    out->has_dxil = (gfx.format == SDL_GPU_SHADERFORMAT_DXIL) ? 1 : 0;
-    out->has_hdr10 = gfx.hdr10 ? 1 : 0;
-    out->has_bc7 = SDL_GPUTextureSupportsFormat(gfx.dev, SDL_GPU_TEXTUREFORMAT_BC7_RGBA_UNORM,
-                                                SDL_GPU_TEXTURETYPE_2D, SDL_GPU_TEXTUREUSAGE_SAMPLER) ? 1 : 0;
-    out->has_astc = SDL_GPUTextureSupportsFormat(gfx.dev, SDL_GPU_TEXTUREFORMAT_ASTC_4x4_UNORM,
-                                                 SDL_GPU_TEXTURETYPE_2D, SDL_GPU_TEXTUREUSAGE_SAMPLER) ? 1 : 0;
-    out->has_indirect_draw = 1;
-    out->has_hw_rt = 0;
+    if (gfx.dev) {
+        out->has_dxil = (gfx.format == SDL_GPU_SHADERFORMAT_DXIL) ? 1 : 0;
+        out->has_hdr10 = gfx.hdr10 ? 1 : 0;
+        out->has_bc7 = SDL_GPUTextureSupportsFormat(gfx.dev, SDL_GPU_TEXTUREFORMAT_BC7_RGBA_UNORM,
+                                                    SDL_GPU_TEXTURETYPE_2D, SDL_GPU_TEXTUREUSAGE_SAMPLER) ? 1 : 0;
+        out->has_astc = SDL_GPUTextureSupportsFormat(gfx.dev, SDL_GPU_TEXTUREFORMAT_ASTC_4x4_UNORM,
+                                                     SDL_GPU_TEXTURETYPE_2D, SDL_GPU_TEXTUREUSAGE_SAMPLER) ? 1 : 0;
+        out->has_indirect_draw = 1;
+        out->has_hw_rt = 0;
+    }
     out->max_tex_array_layers = 2048;
     out->max_compute_workgroup_x = 1024;
-    /* SDL_GPU v1 records work on one managed command queue and does not expose
-       native heap, descriptor, mesh, or ray-query operations. Keep these
-       capability bits fail-closed until a backend supplies the operation and
-       a matching feature query. */
+    /* Native bits are advertised only after the adapter has created and
+       probed real objects. SDL_GPU remains conservative for unsupported
+       operations. */
+#ifdef SDL_PLATFORM_APPLE
+    /* The first adapter deliberately exposes one real graphics queue. A
+       separate async compute queue requires an additional command-queue and
+       ownership contract, so it remains false until that path exists. */
+    out->has_async_compute = 0;
+    out->has_heap_aliasing = gfx_metal_supports(K_GFX_NATIVE_OP_HEAP_ALIAS) ? 1 : 0;
+#elif defined(_WIN32)
+    out->has_async_compute = gfx_d3d12_supports(K_GFX_NATIVE_OP_COMPUTE_ENCODER) ? 1 : 0;
+    out->has_heap_aliasing = gfx_d3d12_supports(K_GFX_NATIVE_OP_HEAP_ALIAS) ? 1 : 0;
+    out->has_bindless = 0; /* Fixed descriptor ranges only. */
+#elif defined(K_GFX_VULKAN)
+    out->has_async_compute = gfx_vk_async();
+    out->has_heap_aliasing = gfx_vk_supports(K_GFX_NATIVE_OP_HEAP_ALIAS);
+#else
     out->has_async_compute = 0;
     out->has_heap_aliasing = 0;
+#endif
+#ifndef _WIN32
     out->has_bindless = 0;
+#endif
     out->has_mesh_shader = 0;
     out->has_ray_query = 0;
 }
 
-/* The portable package is currently backed by SDL_GPU. Returning an explicit
-   backend identity lets KX keep native capability decisions fail-closed and
-   makes telemetry distinguish the fallback from future native adapters. */
+/* Returning an explicit backend identity lets KX keep native capability
+   decisions fail-closed and makes telemetry distinguish SDL_GPU from a live
+   native adapter. */
 int32_t k_gfx_backend_kind(void) {
+#ifdef SDL_PLATFORM_APPLE
+    return gfx_metal_active() ? 1 : 0; /* BACKEND_METAL : BACKEND_SDL_GPU */
+#elif defined(_WIN32)
+    return gfx_d3d12_active() ? 2 : 0; /* BACKEND_D3D12 : BACKEND_SDL_GPU */
+#elif defined(K_GFX_VULKAN)
+    return gfx_vk_active() ? K_GFX_BACKEND_VULKAN : K_GFX_BACKEND_SDL_GPU;
+#else
     return 0; /* BACKEND_SDL_GPU */
+#endif
+}
+
+int64_t k_gfx_native_next_serial(void) {
+#if defined(SDL_PLATFORM_APPLE) || defined(_WIN32)
+    return gfx_metal_next_serial();
+#elif defined(K_GFX_VULKAN)
+    return gfx_vk_next_serial();
+#else
+    return 0;
+#endif
 }
 
 /* Native operations are deliberately separate from SDL_GPU's managed queue.
    Returning unsupported here prevents callers from treating a logical SDL
    resource or queue as a native fence, heap, or descriptor table. */
+static int gfx_native_stream_idle(void) {
+    /* SDL_GPU command buffers and passes are opaque to Metal. Rejecting a
+       native begin while any SDL work is recorded makes mixed submission an
+       explicit invalid operation instead of relying on backend ordering. */
+    return gfx.cmd == NULL && gfx.pass == NULL && gfx.cpass == NULL && gfx.copy_pass == NULL;
+}
+
 uint8_t k_gfx_native_operation_supported(int32_t operation) {
+#if defined(SDL_PLATFORM_APPLE) || defined(_WIN32)
+    return gfx_metal_supports(operation) ? 1 : 0;
+#elif defined(K_GFX_VULKAN)
+    return gfx_vk_supports(operation) ? 1 : 0;
+#else
     (void)operation;
     return 0;
+#endif
 }
 
 int32_t k_gfx_native_queue_submit(int32_t queue, int64_t wait_serial, int64_t signal_serial) {
+#if defined(SDL_PLATFORM_APPLE) || defined(_WIN32)
+    if (!gfx_native_stream_idle()) {
+        gfx_metal_record_failure(K_GFX_NATIVE_FAILURE_ENCODER_CONFLICT);
+        return -2;
+    }
+    return gfx_metal_queue_submit(queue, wait_serial, signal_serial);
+#elif defined(K_GFX_VULKAN)
+    if (!gfx_native_stream_idle()) {
+        gfx_vk_record_failure(K_GFX_NATIVE_FAILURE_ENCODER_CONFLICT);
+        return -2;
+    }
+    return gfx_vk_queue_submit(queue, wait_serial, signal_serial);
+#else
     (void)queue; (void)wait_serial; (void)signal_serial;
     return -1; /* RHI_UNSUPPORTED */
+#endif
 }
 
 int32_t k_gfx_native_fence_wait(int32_t queue, int64_t serial) {
+#if defined(SDL_PLATFORM_APPLE) || defined(_WIN32)
+    return gfx_metal_fence_wait(queue, serial);
+#elif defined(K_GFX_VULKAN)
+    return gfx_vk_fence_wait(queue, serial);
+#else
     (void)queue; (void)serial;
     return -1; /* RHI_UNSUPPORTED */
+#endif
 }
 
 uint32_t k_gfx_native_heap_create(int64_t size, int64_t alignment) {
+#if defined(SDL_PLATFORM_APPLE) || defined(_WIN32)
+    return gfx_metal_heap_create(size, alignment);
+#elif defined(K_GFX_VULKAN)
+    return gfx_vk_heap_create(size, alignment);
+#else
     (void)size; (void)alignment;
     return 0;
+#endif
+}
+
+uint8_t k_gfx_native_heap_release(uint32_t heap) {
+#if defined(SDL_PLATFORM_APPLE) || defined(_WIN32)
+    return gfx_metal_heap_release(heap);
+#elif defined(K_GFX_VULKAN)
+    return gfx_vk_heap_release(heap);
+#else
+    (void)heap;
+    return 0;
+#endif
+}
+
+int32_t k_gfx_native_command_begin(int32_t queue, int64_t wait_serial,
+                                   int64_t signal_serial, int64_t owner) {
+#if defined(SDL_PLATFORM_APPLE) || defined(_WIN32)
+    if (!gfx_native_stream_idle()) {
+        gfx_metal_record_failure(K_GFX_NATIVE_FAILURE_ENCODER_CONFLICT);
+        return -2;
+    }
+    return gfx_metal_command_begin(queue, wait_serial, signal_serial, owner);
+#elif defined(K_GFX_VULKAN)
+    if (!gfx_native_stream_idle()) {
+        gfx_vk_record_failure(K_GFX_NATIVE_FAILURE_ENCODER_CONFLICT);
+        return -2;
+    }
+    return gfx_vk_command_begin(queue, wait_serial, signal_serial, owner);
+#else
+    (void)queue; (void)wait_serial; (void)signal_serial; (void)owner;
+    return -1;
+#endif
+}
+
+int32_t k_gfx_native_render_encoder_begin(uint32_t resource, int64_t owner) {
+#if defined(SDL_PLATFORM_APPLE) || defined(_WIN32)
+    return gfx_metal_render_encoder_begin(resource, owner);
+#elif defined(K_GFX_VULKAN_FRAME)
+    return gfx_vk_render_encoder_begin(resource, owner);
+#else
+    (void)resource; (void)owner;
+    return -1;
+#endif
+}
+
+int32_t k_gfx_native_render_encoder_begin_depth(uint32_t color, uint32_t depth, int64_t owner) {
+#if defined(SDL_PLATFORM_APPLE) || defined(_WIN32)
+    return gfx_metal_render_encoder_begin_depth(color, depth, owner);
+#elif defined(K_GFX_VULKAN_FRAME)
+    return gfx_vk_render_encoder_begin_depth(color, depth, owner);
+#else
+    (void)color; (void)depth; (void)owner;
+    return -1;
+#endif
+}
+
+int32_t k_gfx_native_compute_encoder_begin(int64_t owner) {
+#if defined(SDL_PLATFORM_APPLE) || defined(_WIN32)
+    return gfx_metal_compute_encoder_begin(owner);
+#elif defined(K_GFX_VULKAN)
+    return gfx_vk_compute_encoder_begin(owner);
+#else
+    (void)owner;
+    return -1;
+#endif
+}
+
+int32_t k_gfx_native_encoder_end(void) {
+#if defined(SDL_PLATFORM_APPLE) || defined(_WIN32)
+    return gfx_metal_encoder_end();
+#elif defined(K_GFX_VULKAN)
+    return gfx_vk_encoder_end();
+#else
+    return -1;
+#endif
+}
+
+int32_t k_gfx_native_command_end(void) {
+#if defined(SDL_PLATFORM_APPLE) || defined(_WIN32)
+    return gfx_metal_command_end();
+#elif defined(K_GFX_VULKAN)
+    return gfx_vk_command_end();
+#else
+    return -1;
+#endif
+}
+
+void k_gfx_native_command_abort(void) {
+#if defined(SDL_PLATFORM_APPLE) || defined(_WIN32)
+    gfx_metal_command_abort();
+#elif defined(K_GFX_VULKAN)
+    gfx_vk_command_abort();
+#endif
+}
+
+int32_t k_gfx_native_owner_acquire(int64_t owner) {
+#if defined(SDL_PLATFORM_APPLE) || defined(_WIN32)
+    return gfx_metal_owner_acquire(owner);
+#elif defined(K_GFX_VULKAN)
+    return gfx_vk_owner_acquire(owner);
+#else
+    (void)owner;
+    return -1;
+#endif
+}
+
+int32_t k_gfx_native_owner_release(int64_t owner) {
+#if defined(SDL_PLATFORM_APPLE) || defined(_WIN32)
+    return gfx_metal_owner_release(owner);
+#elif defined(K_GFX_VULKAN)
+    return gfx_vk_owner_release(owner);
+#else
+    (void)owner;
+    return -1;
+#endif
+}
+
+uint32_t k_gfx_native_resource_create(int32_t kind, int64_t size, int64_t owner) {
+#if defined(SDL_PLATFORM_APPLE) || defined(_WIN32)
+    return gfx_metal_resource_create(kind, size, owner);
+#elif defined(K_GFX_VULKAN)
+    return gfx_vk_resource_create(kind, size, owner);
+#else
+    (void)kind; (void)size; (void)owner;
+    return 0;
+#endif
+}
+
+uint32_t k_gfx_native_texture_create(int32_t width, int32_t height, int64_t owner) {
+#if defined(SDL_PLATFORM_APPLE) || defined(_WIN32)
+    return gfx_metal_texture_create(width, height, owner);
+#elif defined(K_GFX_VULKAN_FRAME)
+    return gfx_vk_texture_create(width, height, owner);
+#else
+    (void)width; (void)height; (void)owner;
+    return 0;
+#endif
+}
+
+uint32_t k_gfx_native_texture_array_create(int32_t width, int32_t height, int32_t layers, int64_t owner) {
+#if defined(SDL_PLATFORM_APPLE) || defined(_WIN32)
+    return gfx_metal_texture_array_create(width, height, layers, owner);
+#elif defined(K_GFX_VULKAN_FRAME)
+    return gfx_vk_texture_array_create(width, height, layers, owner);
+#else
+    (void)width; (void)height; (void)layers; (void)owner;
+    return 0;
+#endif
+}
+
+uint32_t k_gfx_native_texture_array_create_ex(int32_t width, int32_t height, int32_t layers,
+                                              int32_t mips, int32_t srgb, int64_t owner) {
+#if defined(SDL_PLATFORM_APPLE) || defined(_WIN32)
+    return gfx_metal_texture_array_create_ex(width, height, layers, mips, srgb, owner);
+#elif defined(K_GFX_VULKAN_FRAME)
+    return gfx_vk_texture_array_create_ex(width, height, layers, mips, srgb, owner);
+#else
+    (void)width; (void)height; (void)layers; (void)mips; (void)srgb; (void)owner;
+    return 0;
+#endif
+}
+
+uint32_t k_gfx_native_texture_array_create_image(k_gfx_bytes data, int32_t layers,
+                                                 int32_t mips, int32_t srgb, int64_t owner) {
+#if defined(SDL_PLATFORM_APPLE) || defined(_WIN32)
+    return gfx_metal_texture_array_create_image(data, layers, mips, srgb, owner);
+#elif defined(K_GFX_VULKAN_FRAME)
+    return gfx_vk_texture_array_create_image(data, layers, mips, srgb, owner);
+#else
+    (void)data; (void)layers; (void)mips; (void)srgb; (void)owner;
+    return 0;
+#endif
+}
+
+uint32_t k_gfx_native_depth_create(int32_t width, int32_t height, int64_t owner) {
+#if defined(SDL_PLATFORM_APPLE) || defined(_WIN32)
+    return gfx_metal_depth_create(width, height, owner);
+#elif defined(K_GFX_VULKAN_FRAME)
+    return gfx_vk_depth_create(width, height, owner);
+#else
+    (void)width; (void)height; (void)owner;
+    return 0;
+#endif
+}
+
+int32_t k_gfx_native_resource_upload(uint32_t resource, int64_t offset,
+                                     k_gfx_bytes data, int64_t owner) {
+#if defined(SDL_PLATFORM_APPLE) || defined(_WIN32)
+    return gfx_metal_resource_upload(resource, offset, data, owner);
+#elif defined(K_GFX_VULKAN)
+    return gfx_vk_resource_upload(resource, offset, data, owner);
+#else
+    (void)resource; (void)offset; (void)data; (void)owner;
+    return -1;
+#endif
+}
+
+int32_t k_gfx_native_texture_upload(uint32_t resource, k_gfx_bytes data, int64_t owner) {
+#if defined(SDL_PLATFORM_APPLE) || defined(_WIN32)
+    return gfx_metal_texture_upload(resource, data, owner);
+#elif defined(K_GFX_VULKAN_FRAME)
+    return gfx_vk_texture_upload(resource, data, owner);
+#else
+    (void)resource; (void)data; (void)owner;
+    return -1;
+#endif
+}
+
+int32_t k_gfx_native_texture_array_upload(uint32_t resource, int32_t layer,
+                                          k_gfx_bytes data, int64_t owner) {
+#if defined(SDL_PLATFORM_APPLE) || defined(_WIN32)
+    return gfx_metal_texture_array_upload(resource, layer, data, owner);
+#elif defined(K_GFX_VULKAN_FRAME)
+    return gfx_vk_texture_array_upload(resource, layer, data, owner);
+#else
+    (void)resource; (void)layer; (void)data; (void)owner;
+    return -1;
+#endif
+}
+
+int32_t k_gfx_native_texture_array_upload_image(uint32_t resource, int32_t layer,
+                                                k_gfx_bytes data, int64_t owner) {
+#if defined(SDL_PLATFORM_APPLE) || defined(_WIN32)
+    return gfx_metal_texture_array_upload_image(resource, layer, data, owner);
+#elif defined(K_GFX_VULKAN_FRAME)
+    return gfx_vk_texture_array_upload_image(resource, layer, data, owner);
+#else
+    (void)resource; (void)layer; (void)data; (void)owner;
+    return -1;
+#endif
+}
+
+int32_t k_gfx_native_texture_array_upload_image_ex(uint32_t resource, int32_t layer,
+                                                   k_gfx_bytes data, int32_t generate_mips,
+                                                   int64_t owner) {
+#if defined(SDL_PLATFORM_APPLE) || defined(_WIN32)
+    return gfx_metal_texture_array_upload_image_ex(resource, layer, data, generate_mips, owner);
+#elif defined(K_GFX_VULKAN_FRAME)
+    return gfx_vk_texture_array_upload_image_ex(resource, layer, data, generate_mips, owner);
+#else
+    (void)resource; (void)layer; (void)data; (void)generate_mips; (void)owner;
+    return -1;
+#endif
+}
+
+int32_t k_gfx_native_resource_info(uint32_t resource, int32_t field) {
+#if defined(SDL_PLATFORM_APPLE) || defined(_WIN32)
+    return gfx_metal_resource_info(resource, field);
+#elif defined(K_GFX_VULKAN_FRAME)
+    return gfx_vk_resource_info(resource, field);
+#else
+    (void)resource; (void)field;
+    return 0;
+#endif
+}
+
+int32_t k_gfx_native_bind_interleave(uint32_t left, uint32_t right, uint32_t output, int64_t owner) {
+#ifdef K_GFX_VULKAN
+    return gfx_vk_bind_interleave(left, right, output, owner);
+#else
+    (void)left; (void)right; (void)output; (void)owner;
+    return -1;
+#endif
+}
+
+int32_t k_gfx_native_resource_readback(uint32_t resource, k_gfx_bytes data, int64_t owner) {
+#ifdef K_GFX_VULKAN
+    return gfx_vk_resource_readback(resource, data, owner);
+#else
+    (void)resource; (void)data; (void)owner;
+    return -1;
+#endif
+}
+
+int32_t k_gfx_native_resource_use(uint32_t resource, int64_t owner) {
+#if defined(SDL_PLATFORM_APPLE) || defined(_WIN32)
+    return gfx_metal_resource_use(resource, owner);
+#elif defined(K_GFX_VULKAN)
+    return gfx_vk_resource_use(resource, owner);
+#else
+    (void)resource; (void)owner;
+    return -1;
+#endif
+}
+
+uint8_t k_gfx_native_resource_release(uint32_t resource, int64_t owner) {
+#if defined(SDL_PLATFORM_APPLE) || defined(_WIN32)
+    return gfx_metal_resource_release(resource, owner);
+#elif defined(K_GFX_VULKAN)
+    return gfx_vk_resource_release(resource, owner);
+#else
+    (void)resource; (void)owner;
+    return 0;
+#endif
+}
+
+uint32_t k_gfx_native_sampler_create(int32_t min_filter, int32_t mag_filter, int32_t mip_filter,
+                                     int32_t wrap_u, int32_t wrap_v, float max_anisotropy,
+                                     int64_t owner) {
+#if defined(SDL_PLATFORM_APPLE) || defined(_WIN32)
+    return gfx_metal_sampler_create(min_filter, mag_filter, mip_filter, wrap_u, wrap_v,
+                                    max_anisotropy, owner);
+#elif defined(K_GFX_VULKAN_FRAME)
+    return gfx_vk_sampler_create(min_filter, mag_filter, mip_filter, wrap_u, wrap_v,
+                                    max_anisotropy, owner);
+#else
+    (void)min_filter; (void)mag_filter; (void)mip_filter; (void)wrap_u; (void)wrap_v;
+    (void)max_anisotropy; (void)owner;
+    return 0;
+#endif
+}
+
+uint8_t k_gfx_native_sampler_release(uint32_t sampler, int64_t owner) {
+#if defined(SDL_PLATFORM_APPLE) || defined(_WIN32)
+    return gfx_metal_sampler_release(sampler, owner);
+#elif defined(K_GFX_VULKAN_FRAME)
+    return gfx_vk_sampler_release(sampler, owner);
+#else
+    (void)sampler; (void)owner;
+    return 0;
+#endif
+}
+
+uint32_t k_gfx_native_pipeline_create(int32_t kind, int64_t owner) {
+#if defined(SDL_PLATFORM_APPLE) || defined(_WIN32)
+    return gfx_metal_pipeline_create(kind, owner);
+#elif defined(K_GFX_VULKAN)
+    return gfx_vk_pipeline_create(kind, owner);
+#else
+    (void)kind; (void)owner;
+    return 0;
+#endif
+}
+
+uint8_t k_gfx_native_pipeline_release(uint32_t pipeline, int64_t owner) {
+#if defined(SDL_PLATFORM_APPLE) || defined(_WIN32)
+    return gfx_metal_pipeline_release(pipeline, owner);
+#elif defined(K_GFX_VULKAN)
+    return gfx_vk_pipeline_release(pipeline, owner);
+#else
+    (void)pipeline; (void)owner;
+    return 0;
+#endif
+}
+
+int32_t k_gfx_native_draw(uint32_t pipeline, uint32_t vertex_buffer,
+                          int32_t vertex_count, int32_t instance_count, int64_t owner) {
+#if defined(SDL_PLATFORM_APPLE) || defined(_WIN32)
+    return gfx_metal_draw(pipeline, vertex_buffer, vertex_count, instance_count, owner);
+#elif defined(K_GFX_VULKAN_FRAME)
+    return gfx_vk_draw(pipeline, vertex_buffer, vertex_count, instance_count, owner);
+#else
+    (void)pipeline; (void)vertex_buffer; (void)vertex_count; (void)instance_count; (void)owner;
+    return -1;
+#endif
+}
+
+int32_t k_gfx_native_draw_range(uint32_t pipeline, uint32_t vertex_buffer,
+                                int32_t vertex_offset, int32_t vertex_count,
+                                int32_t instance_count, int64_t owner) {
+#if defined(SDL_PLATFORM_APPLE) || defined(_WIN32)
+    return gfx_metal_draw_range(pipeline, vertex_buffer, vertex_offset, vertex_count,
+                                instance_count, owner);
+#elif defined(K_GFX_VULKAN_FRAME)
+    return gfx_vk_draw_range(pipeline, vertex_buffer, vertex_offset, vertex_count,
+                                instance_count, owner);
+#else
+    (void)pipeline; (void)vertex_buffer; (void)vertex_offset;
+    (void)vertex_count; (void)instance_count; (void)owner;
+    return -1;
+#endif
+}
+
+int32_t k_gfx_native_indexed_draw(const k_gfx_native_indexed_draw_desc *draw) {
+#if defined(SDL_PLATFORM_APPLE) || defined(_WIN32)
+    if (!draw || draw->owner <= 0 || draw->index_count <= 0 || draw->index_offset < 0 ||
+        draw->material_slot < 0 || !draw->srgb_texture || !draw->linear_texture)
+        return -2;
+    if (!draw->sampler) {
+        if (draw->srgb_texture != draw->linear_texture) return -2;
+        return gfx_metal_draw_indexed(draw->pipeline, draw->vertex_buffer, draw->index_buffer,
+                                      draw->index_offset, draw->index_count, draw->srgb_texture,
+                                      draw->material, draw->material_slot, draw->owner);
+    }
+    return gfx_metal_draw_indexed_textures(draw->pipeline, draw->vertex_buffer, draw->index_buffer,
+                                           draw->index_offset, draw->index_count, draw->srgb_texture,
+                                           draw->linear_texture, draw->material, draw->sampler,
+                                           draw->material_slot, draw->owner);
+#elif defined(K_GFX_VULKAN_FRAME)
+    return gfx_vk_indexed_draw(draw);
+#else
+    (void)draw;
+    return -1;
+#endif
+}
+
+int32_t k_gfx_native_draw_post(uint32_t pipeline, uint32_t texture,
+                               uint32_t material, int64_t owner) {
+#if defined(SDL_PLATFORM_APPLE) || defined(_WIN32)
+    return gfx_metal_draw_post(pipeline, texture, material, owner);
+#elif defined(K_GFX_VULKAN_FRAME)
+    return gfx_vk_draw_post(pipeline, texture, material, owner);
+#else
+    (void)pipeline; (void)texture; (void)material; (void)owner;
+    return -1;
+#endif
+}
+
+int32_t k_gfx_native_dispatch(uint32_t pipeline, int32_t x, int32_t y, int32_t z, int64_t owner) {
+#if defined(SDL_PLATFORM_APPLE) || defined(_WIN32)
+    return gfx_metal_dispatch(pipeline, x, y, z, owner);
+#elif defined(K_GFX_VULKAN)
+    return gfx_vk_dispatch(pipeline, x, y, z, owner);
+#else
+    (void)pipeline; (void)x; (void)y; (void)z; (void)owner;
+    return -1;
+#endif
+}
+
+uint8_t k_gfx_native_swapchain_available(void) {
+#if defined(SDL_PLATFORM_APPLE) || defined(_WIN32)
+    return gfx_metal_swapchain_available() ? 1 : 0;
+#elif defined(K_GFX_VULKAN_FRAME)
+    return gfx_vk_swapchain_available() ? 1 : 0;
+#else
+    return 0;
+#endif
+}
+
+uint32_t k_gfx_native_swapchain_acquire(int32_t width, int32_t height, int64_t owner) {
+#if defined(SDL_PLATFORM_APPLE) || defined(_WIN32)
+    return gfx_metal_swapchain_acquire(width, height, owner);
+#elif defined(K_GFX_VULKAN_FRAME)
+    return gfx_vk_swapchain_acquire(width, height, owner);
+#else
+    (void)width; (void)height; (void)owner;
+    return 0;
+#endif
+}
+
+uint8_t k_gfx_native_swapchain_present(uint32_t resource, int64_t owner) {
+#if defined(SDL_PLATFORM_APPLE) || defined(_WIN32)
+    return gfx_metal_swapchain_present(resource, owner);
+#elif defined(K_GFX_VULKAN_FRAME)
+    return gfx_vk_swapchain_present(resource, owner);
+#else
+    (void)resource; (void)owner;
+    return 0;
+#endif
+}
+
+uint8_t k_gfx_native_recover(int32_t width, int32_t height) {
+#if defined(SDL_PLATFORM_APPLE) || defined(_WIN32)
+    return gfx_metal_recover(width, height);
+#elif defined(K_GFX_VULKAN)
+    if (!gfx_native_stream_idle()) {
+        gfx_vk_record_failure(K_GFX_NATIVE_FAILURE_ENCODER_CONFLICT);
+        return 0;
+    }
+    return gfx_vk_recover(width, height);
+#else
+    (void)width; (void)height;
+    return 0;
+#endif
+}
+
+int32_t k_gfx_native_failure_code(void) {
+#if defined(SDL_PLATFORM_APPLE) || defined(_WIN32)
+    return gfx_metal_failure_code();
+#elif defined(K_GFX_VULKAN)
+    return gfx_vk_failure_code();
+#else
+    return 0;
+#endif
+}
+
+int64_t k_gfx_native_failure_count(void) {
+#if defined(SDL_PLATFORM_APPLE) || defined(_WIN32)
+    return gfx_metal_failure_count();
+#elif defined(K_GFX_VULKAN)
+    return gfx_vk_failure_count();
+#else
+    return 0;
+#endif
+}
+
+void k_gfx_native_failure_clear(void) {
+#if defined(SDL_PLATFORM_APPLE) || defined(_WIN32)
+    gfx_metal_failure_clear();
+#elif defined(K_GFX_VULKAN)
+    gfx_vk_failure_clear();
+#endif
 }
 
 uint32_t k_gfx_native_descriptor_table_create(int32_t capacity) {
+#ifdef _WIN32
+    return gfx_d3d12_descriptor_table_create(capacity);
+#elif defined(K_GFX_VULKAN)
+    return gfx_vk_descriptor_table_create(capacity);
+#else
     (void)capacity;
     return 0;
+#endif
+}
+
+uint8_t k_gfx_native_descriptor_table_release(uint32_t table) {
+#if defined(SDL_PLATFORM_APPLE) || defined(_WIN32)
+    return gfx_metal_descriptor_table_release(table);
+#elif defined(K_GFX_VULKAN)
+    return gfx_vk_descriptor_table_release(table);
+#else
+    (void)table;
+    return 0;
+#endif
 }
 
 uint8_t k_gfx_swapchain_is_hdr(void) {

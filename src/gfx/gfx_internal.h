@@ -14,6 +14,69 @@
 
 #include "gfx_api.h"
 #include "gfx_blob.h"
+#ifdef SDL_PLATFORM_APPLE
+#include "gfx_native_metal.h"
+#endif
+#ifdef _WIN32
+#include "gfx_native_d3d12.h"
+/* The native facade has one operation table.  These aliases keep the facade
+   identical across backends while the Windows implementation remains a
+   separate translation unit with its own resource ownership. */
+#define gfx_metal_init gfx_d3d12_init
+#define gfx_metal_shutdown gfx_d3d12_shutdown
+#define gfx_metal_active gfx_d3d12_active
+#define gfx_metal_command_active gfx_d3d12_command_active
+#define gfx_metal_next_serial gfx_d3d12_next_serial
+#define gfx_metal_attach_layer gfx_d3d12_attach_layer
+#define gfx_metal_swapchain_available gfx_d3d12_swapchain_available
+#define gfx_metal_swapchain_acquire gfx_d3d12_swapchain_acquire
+#define gfx_metal_swapchain_present gfx_d3d12_swapchain_present
+#define gfx_metal_recover gfx_d3d12_recover
+#define gfx_metal_supports gfx_d3d12_supports
+#define gfx_metal_queue_submit gfx_d3d12_queue_submit
+#define gfx_metal_fence_wait gfx_d3d12_fence_wait
+#define gfx_metal_heap_create gfx_d3d12_heap_create
+#define gfx_metal_heap_release gfx_d3d12_heap_release
+#define gfx_metal_descriptor_table_create gfx_d3d12_descriptor_table_create
+#define gfx_metal_descriptor_table_release gfx_d3d12_descriptor_table_release
+#define gfx_metal_command_begin gfx_d3d12_command_begin
+#define gfx_metal_render_encoder_begin gfx_d3d12_render_encoder_begin
+#define gfx_metal_render_encoder_begin_depth gfx_d3d12_render_encoder_begin_depth
+#define gfx_metal_compute_encoder_begin gfx_d3d12_compute_encoder_begin
+#define gfx_metal_encoder_end gfx_d3d12_encoder_end
+#define gfx_metal_command_end gfx_d3d12_command_end
+#define gfx_metal_command_abort gfx_d3d12_command_abort
+#define gfx_metal_owner_acquire gfx_d3d12_owner_acquire
+#define gfx_metal_owner_release gfx_d3d12_owner_release
+#define gfx_metal_resource_create gfx_d3d12_resource_create
+#define gfx_metal_texture_create gfx_d3d12_texture_create
+#define gfx_metal_texture_array_create gfx_d3d12_texture_array_create
+#define gfx_metal_texture_array_create_ex gfx_d3d12_texture_array_create_ex
+#define gfx_metal_texture_array_create_image gfx_d3d12_texture_array_create_image
+#define gfx_metal_depth_create gfx_d3d12_depth_create
+#define gfx_metal_resource_upload gfx_d3d12_resource_upload
+#define gfx_metal_texture_upload gfx_d3d12_texture_upload
+#define gfx_metal_texture_array_upload gfx_d3d12_texture_array_upload
+#define gfx_metal_texture_array_upload_image gfx_d3d12_texture_array_upload_image
+#define gfx_metal_texture_array_upload_image_ex gfx_d3d12_texture_array_upload_image_ex
+#define gfx_metal_resource_info gfx_d3d12_resource_info
+#define gfx_metal_resource_use gfx_d3d12_resource_use
+#define gfx_metal_resource_release gfx_d3d12_resource_release
+#define gfx_metal_sampler_create gfx_d3d12_sampler_create
+#define gfx_metal_sampler_release gfx_d3d12_sampler_release
+#define gfx_metal_pipeline_create gfx_d3d12_pipeline_create
+#define gfx_metal_pipeline_release gfx_d3d12_pipeline_release
+#define gfx_metal_draw gfx_d3d12_draw
+#define gfx_metal_draw_range gfx_d3d12_draw_range
+#define gfx_metal_draw_indexed gfx_d3d12_draw_indexed
+#define gfx_metal_draw_indexed_textures gfx_d3d12_draw_indexed_textures
+#define gfx_metal_draw_post gfx_d3d12_draw_post
+#define gfx_metal_dispatch gfx_d3d12_dispatch
+#define gfx_metal_failure_code gfx_d3d12_failure_code
+#define gfx_metal_failure_count gfx_d3d12_failure_count
+#define gfx_metal_failure_clear gfx_d3d12_failure_clear
+#define gfx_metal_record_failure gfx_d3d12_record_failure
+#endif
 
 #ifdef K_COVERAGE_BUILD
 int gfx_cov_fi(const char *tag);
@@ -255,6 +318,7 @@ SDL_GPUCommandBuffer *gfx_cmd(void);
 bool gfx_submit(void);
 /* Submits what has been recorded and waits until the GPU has done it all. */
 bool gfx_finish(void);
+void gfx_staging_retire(void);
 void gfx_staging_close(void);
 void gfx_end_copy_batch_internal(void);
 
