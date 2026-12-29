@@ -15,11 +15,17 @@ int gfx_d3d12_init(void);
 void gfx_d3d12_shutdown(void);
 int gfx_d3d12_active(void);
 int gfx_d3d12_command_active(void);
+int32_t gfx_d3d12_pass_profile_begin(int64_t wait, int64_t signal, int64_t owner);
+int32_t gfx_d3d12_get_gpu_pass(int64_t serial, int64_t owner, int32_t index, k_gfx_native_gpu_pass *out);
+int32_t gfx_d3d12_profiled_begin(int64_t wait, int64_t signal, int64_t owner);
+int32_t gfx_d3d12_get_gpu_sample(int64_t serial, int64_t owner, k_gfx_native_gpu_sample *out);
 int64_t gfx_d3d12_next_serial(void);
 int gfx_d3d12_attach_layer(void *hwnd, int32_t width, int32_t height);
 int gfx_d3d12_swapchain_available(void);
+int gfx_d3d12_resize_ready(int64_t owner);
 uint32_t gfx_d3d12_swapchain_acquire(int32_t width, int32_t height, int64_t owner);
 uint8_t gfx_d3d12_swapchain_present(uint32_t resource, int64_t owner);
+uint8_t gfx_d3d12_swapchain_present_capture(uint32_t resource, int64_t owner);
 uint8_t gfx_d3d12_recover(int32_t width, int32_t height);
 int gfx_d3d12_supports(int32_t operation);
 int gfx_d3d12_queue_submit(int32_t queue, int64_t wait_serial, int64_t signal_serial);
@@ -46,6 +52,7 @@ uint32_t gfx_d3d12_texture_array_create_ex(int32_t width, int32_t height, int32_
 uint32_t gfx_d3d12_texture_array_create_image(k_gfx_bytes data, int32_t layers,
                                               int32_t mips, int32_t srgb, int64_t owner);
 uint32_t gfx_d3d12_depth_create(int32_t width, int32_t height, int64_t owner);
+int32_t gfx_d3d12_resource_readback(uint32_t resource, k_gfx_bytes data, int64_t owner);
 int32_t gfx_d3d12_resource_upload(uint32_t resource, int64_t offset, k_gfx_bytes data, int64_t owner);
 int32_t gfx_d3d12_texture_upload(uint32_t resource, k_gfx_bytes data, int64_t owner);
 int32_t gfx_d3d12_texture_array_upload(uint32_t resource, int32_t layer, k_gfx_bytes data, int64_t owner);

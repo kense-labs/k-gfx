@@ -19,10 +19,13 @@ The naming convention the check relies on: the K struct `TextureDesc` is
 `k_gfx_buffer_slice`, `u8[:]` is `k_gfx_bytes`, `T&` is a pointer; the
 same with `k_ui_` for ui and `k_audio_` for audio.
 
-Runnable from this repository's root: python test/api_check.py [audio|gfx|ui]
+Run python test/api_check.py --consumer ../kx to include the locked k-ui module.
 """
 
+import argparse
+import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -206,10 +209,30 @@ def abi_problem(ctype, structs):
     return None
 
 
-def check(module):
+def locked_ui(consumer):
+    """Read the audited consumer's pinned UI source without updating its cache."""
+    lock = consumer / "k.lock"
+    if not lock.is_file():
+        sys.exit("UI ABI check requires --consumer DIR with a locked k-ui dependency")
+    subprocess.run(["k", "audit"], cwd=consumer, check=True)
+    pins = [row[4] for line in lock.read_text(encoding="utf-8").splitlines()
+            if len(row := line.split("\t")) == 7 and
+            row[:3] == ["git", "ui", "https://github.com/kense-labs/k-ui"]]
+    if len(pins) != 1 or not re.fullmatch("[0-9a-f]{40}", pins[0]):
+        sys.exit("Expected exactly one locked kense-labs/k-ui revision")
+    revision = pins[0]
+    home = Path(os.getenv("K_HOME") or Path.home() / ".klang")
+    package = home / "pkg/github.com/kense-labs/k-ui" / revision[:12]
+    print(f"UI ABI source: kense-labs/k-ui@{revision}")
+    return subprocess.check_output(["git", "show", revision + ":ui.k"],
+                                   cwd=package, encoding="utf-8")
+
+
+def check(module, consumer=REPO.parent / "kx"):
     header, k_source, macro, prefix = MODULES[module]
     ctext = (REPO / header).read_text(encoding="utf-8")
-    gtext = (REPO / k_source).read_text(encoding="utf-8")
+    gtext = (locked_ui(consumer) if module == "ui"
+             else (REPO / k_source).read_text(encoding="utf-8"))
     cconsts, cfns, cstructs = parse_c(ctext, macro, prefix)
     gconsts, gfns, gstructs = parse_klang(gtext, prefix)
     hname, gname_file = Path(header).name, Path(k_source).name
@@ -253,8 +276,15 @@ def check(module):
 
 if __name__ == "__main__":
     status = 0
-    for module in sys.argv[1:] or MODULES:
-        found = check(module)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--consumer", type=Path, default=REPO.parent / "kx",
+                        help="locked project using k-ui (default: sibling kx)")
+    parser.add_argument("modules", nargs="*", metavar="audio|gfx|ui")
+    args = parser.parse_args()
+    for module in args.modules or MODULES:
+        if module not in MODULES:
+            parser.error(f"unknown module: {module}")
+        found = check(module, args.consumer)
         for p in found:
             print(p)
         print(f"{module} api: " + ("mismatch" if found else

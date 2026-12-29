@@ -19,7 +19,8 @@ else()
 endif()
 target_link_libraries(d3d12_e2e PRIVATE d3d12 dxgi dxguid windowscodecs shlwapi ole32 user32)
 foreach(fault IN ITEMS clean shader_once pixel_once heap_once swapchain_once submit_once
-                       fence_timeout_once device_lost_once)
+                       fence_timeout_once device_lost_once removed_device late_notification
+                       blocked_compute signal_once present_once)
     add_test(NAME d3d12.${fault} COMMAND d3d12_e2e ${fault})
     set_tests_properties(d3d12.${fault} PROPERTIES TIMEOUT 90)
 endforeach()

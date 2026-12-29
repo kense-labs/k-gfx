@@ -319,7 +319,7 @@ struct Event {
 }
 
 struct PassDesc {
-    color: Texture[4] = [Texture { 0 }; 4],     // targets, up to the first zero handle
+    color: Texture[4] = [Texture { 0 }; 4],     // contiguous targets, no holes
     resolve: Texture[4] = [Texture { 0 }; 4],   // where a multisampled target resolves to
     depth: Texture = Texture { 0 },
     layer: i32 = 0,                             // of the color targets: a face, a slice
@@ -335,6 +335,21 @@ struct ComputeTexTarget {
     mip: i32 = 0,
     layer: i32 = 0,
     cycle: bool = false,
+}
+
+// Cumulative for one live managed graphics pipeline. Times cover only
+// successful SDL pipeline creation calls on the CPU, in nanoseconds.
+// warmed_bind_hits is the subset of bind_hits with a prior successful warm.
+struct PipelineStats {
+    warm_hits: i64 = 0,
+    warm_creates: i64 = 0,
+    warm_rejects: i64 = 0,
+    bind_hits: i64 = 0,
+    bind_creates: i64 = 0,
+    bind_rejects: i64 = 0,
+    warmed_bind_hits: i64 = 0,
+    warm_create_ns: i64 = 0,
+    bind_create_ns: i64 = 0,
 }
 
 struct FrameStats {
@@ -375,6 +390,9 @@ let QUEUE_COMPUTE: i32 = 1;
 let QUEUE_COPY: i32 = 2;
 let RHI_UNSUPPORTED: i32 = -1;
 let RHI_INVALID: i32 = -2;
+let NATIVE_PASS_LIMIT: i32 = 32;
+let NATIVE_PASS_RENDER: i32 = 1;
+let NATIVE_PASS_COMPUTE: i32 = 2;
 let NATIVE_OP_QUEUE_SUBMIT: i32 = 1;
 let NATIVE_OP_FENCE_WAIT: i32 = 2;
 let NATIVE_OP_HEAP_ALIAS: i32 = 3;
@@ -1108,8 +1126,10 @@ extern fn native_indexed_draw_raw(draw: const NativeIndexedDrawDesc&) -> i32 = "
 extern fn native_draw_post_raw(pipeline: u32, texture: u32, material: u32, owner: i64) -> i32 = "k_gfx_native_draw_post";
 extern fn native_dispatch_raw(pipeline: u32, x: i32, y: i32, z: i32, owner: i64) -> i32 = "k_gfx_native_dispatch";
 extern fn native_swapchain_available_raw() -> bool = "k_gfx_native_swapchain_available";
+extern fn native_window_resize_raw(width: i32, height: i32, owner: i64) -> bool = "k_gfx_native_window_resize";
 extern fn native_swapchain_acquire_raw(width: i32, height: i32, owner: i64) -> u32 = "k_gfx_native_swapchain_acquire";
 extern fn native_swapchain_present_raw(resource: u32, owner: i64) -> bool = "k_gfx_native_swapchain_present";
+extern fn native_swapchain_present_capture_raw(resource: u32, owner: i64) -> bool = "k_gfx_native_swapchain_present_capture";
 extern fn native_recover_raw(width: i32, height: i32) -> bool = "k_gfx_native_recover";
 extern fn native_failure_code() -> i32 = "k_gfx_native_failure_code";
 extern fn native_failure_count() -> i64 = "k_gfx_native_failure_count";
@@ -1168,6 +1188,72 @@ fn native_command_begin(device: const NativeRhiDevice&, queue: i32,
        !native_operation_supported(NATIVE_OP_COMMAND_BUFFER) { return RHI_UNSUPPORTED; }
     native_command_begin_raw(queue, wait_serial, signal_serial, owner)
 }
+// Profiles one graphics submission. A newer graphics recording supersedes
+// the sample. Query after waiting for its serial and before releasing owner.
+// Memory is sampled at read time: Metal device allocations and recommended
+// working set, or DXGI process-local usage and budget. These are different
+// accounting domains and must not be summed or compared as physical VRAM.
+struct NativeGpuSample {
+    serial: i64 = 0,
+    gpu_ns: i64 = 0,
+    memory_bytes: i64 = 0,
+    budget_bytes: i64 = 0,
+}
+extern fn native_profiled_begin_raw(wait: i64, signal: i64, owner: i64) -> i32 = "k_gfx_native_profiled_begin";
+extern fn native_gpu_sample_raw(serial: i64, owner: i64, out: NativeGpuSample&) -> i32 = "k_gfx_native_get_gpu_sample";
+
+fn native_profiled_begin(device: const NativeRhiDevice&, wait: i64, signal: i64, owner: i64) -> i32 {
+    if device.backend != backend_kind() || owner <= 0 ||
+       (device.backend != BACKEND_METAL && device.backend != BACKEND_D3D12) ||
+       !native_submit_allowed(device, QUEUE_GRAPHICS, wait, signal) ||
+       !native_operation_supported(NATIVE_OP_COMMAND_BUFFER) { return RHI_UNSUPPORTED; }
+    native_profiled_begin_raw(wait, signal, owner)
+}
+// 1 = complete, 0 = pending completion, negative = rejected/unavailable.
+// Failures leave the caller's sample untouched.
+fn native_gpu_sample(device: const NativeRhiDevice&, serial: i64, owner: i64,
+                     out: NativeGpuSample&) -> i32 {
+    if device.backend != backend_kind() || owner <= 0 || serial <= 0 ||
+       (device.backend != BACKEND_METAL && device.backend != BACKEND_D3D12) { return RHI_INVALID; }
+    native_gpu_sample_raw(serial, owner, out)
+}
+// Explicit per-encoder sampling on the native graphics queue. The interval
+// may overlap another pass. Unavailable stage durations are -1, never zero.
+struct NativeGpuPass {
+    serial: i64 = 0,
+    pass_index: i64 = -1,
+    pass_count: i64 = 0,
+    kind: i64 = 0,
+    gpu_ns: i64 = -1,
+    vertex_ns: i64 = -1,
+    fragment_ns: i64 = -1,
+}
+extern fn native_pass_profile_begin_raw(wait: i64, signal: i64, owner: i64) -> i32 = "k_gfx_native_pass_profile_begin";
+extern fn native_gpu_pass_raw(serial: i64, owner: i64, index: i32, out: NativeGpuPass&) -> i32 = "k_gfx_native_get_gpu_pass";
+
+fn native_pass_profile_begin(device: const NativeRhiDevice&, wait: i64, signal: i64, owner: i64) -> i32 {
+    if device.backend != backend_kind() || owner <= 0 ||
+       (device.backend != BACKEND_METAL && device.backend != BACKEND_D3D12) ||
+       !native_submit_allowed(device, QUEUE_GRAPHICS, wait, signal) ||
+       !native_operation_supported(NATIVE_OP_COMMAND_BUFFER) { return RHI_UNSUPPORTED; }
+    native_pass_profile_begin_raw(wait, signal, owner)
+}
+
+fn native_valid_pass_index(index: i32) -> bool
+    ensures in_range: result == (index >= 0 && index < NATIVE_PASS_LIMIT)
+{
+    index >= 0 && index < NATIVE_PASS_LIMIT
+}
+
+// As for native_gpu_sample, query after the matching Fence. Only a complete
+// sample changes out. Index zero is the first successful encoder begin.
+fn native_gpu_pass(device: const NativeRhiDevice&, serial: i64, owner: i64,
+                   index: i32, out: NativeGpuPass&) -> i32 {
+    if device.backend != backend_kind() || owner <= 0 || serial <= 0 || !native_valid_pass_index(index) ||
+       (device.backend != BACKEND_METAL && device.backend != BACKEND_D3D12) { return RHI_INVALID; }
+    native_gpu_pass_raw(serial, owner, index, out)
+}
+
 fn native_render_encoder_begin(device: const NativeRhiDevice&, resource: u32, owner: i64) -> i32 {
     if device.backend == BACKEND_SDL_GPU || resource == 0 || owner <= 0 ||
        !native_operation_supported(NATIVE_OP_RENDER_ENCODER) { return RHI_UNSUPPORTED; }
@@ -1249,8 +1335,12 @@ fn native_bind_interleave(device: const NativeRhiDevice&, left: u32, right: u32,
     }
     native_bind_interleave_raw(left, right, output, owner)
 }
+// Metal and D3D12 return tightly packed RGBA8 for completed offscreen
+// render targets and explicitly captured drawables. Vulkan keeps its existing storage-buffer contract.
 fn native_resource_readback(device: const NativeRhiDevice&, resource: u32, data: u8[:], owner: i64) -> i32 {
-    if device.backend != BACKEND_VULKAN || !native_operation_supported(NATIVE_OP_RESOURCE_OWNERSHIP) {
+    if device.backend != backend_kind() ||
+       (device.backend != BACKEND_VULKAN && device.backend != BACKEND_METAL && device.backend != BACKEND_D3D12) ||
+       !native_operation_supported(NATIVE_OP_RESOURCE_OWNERSHIP) {
         return RHI_UNSUPPORTED;
     }
     if owner <= 0 || resource == 0 || data.len == 0 { return RHI_INVALID; }
@@ -1408,6 +1498,14 @@ fn native_swapchain_available(device: const NativeRhiDevice&) -> bool {
     device.backend != BACKEND_SDL_GPU &&
     native_operation_supported(NATIVE_OP_SWAPCHAIN) && native_swapchain_available_raw()
 }
+// WINDOW_ONLY. Request window units, then use screen_size() in physical
+// pixels for the next acquire and matching depth attachment.
+fn native_window_resize(device: const NativeRhiDevice&, width: i32, height: i32, owner: i64) -> bool {
+    if width <= 0 || height <= 0 || owner <= 0 || device.backend != backend_kind() ||
+       (device.backend != BACKEND_METAL && device.backend != BACKEND_D3D12) ||
+       !native_swapchain_available(device) { return false; }
+    native_window_resize_raw(width, height, owner)
+}
 fn native_swapchain_acquire(device: const NativeRhiDevice&, width: i32, height: i32, owner: i64) -> u32 {
     if !native_swapchain_available(device) || width < 1 || height < 1 || owner <= 0 { return 0; }
     native_swapchain_acquire_raw(width, height, owner)
@@ -1415,6 +1513,14 @@ fn native_swapchain_acquire(device: const NativeRhiDevice&, width: i32, height: 
 fn native_swapchain_present(device: const NativeRhiDevice&, resource: u32, owner: i64) -> bool {
     if !native_swapchain_available(device) || resource == 0 || owner <= 0 { return false; }
     native_swapchain_present_raw(resource, owner)
+}
+// Copy the final rendered drawable on its own graphics queue before present.
+// Read the same token only after its fence, before releasing the drawable.
+fn native_swapchain_present_capture(device: const NativeRhiDevice&, resource: u32, owner: i64) -> bool {
+    if device.backend != backend_kind() ||
+       (device.backend != BACKEND_METAL && device.backend != BACKEND_D3D12) ||
+       !native_swapchain_available(device) || resource == 0 || owner <= 0 { return false; }
+    native_swapchain_present_capture_raw(resource, owner)
 }
 fn native_recover(device: const NativeRhiDevice&, width: i32, height: i32) -> bool {
     if device.backend == BACKEND_SDL_GPU || width < 1 || height < 1 { return false; }
@@ -1769,6 +1875,8 @@ fn pipeline_from_artifacts(vs: const u8[:], fs: const u8[:],
     create_pipeline(vs, fs, desc)
 }
 extern fn release(p: Pipeline) = "k_gfx_release_pipeline";
+// Returns false and zeros out the snapshot for a stale or missing handle.
+extern fn pipeline_stats(p: Pipeline, out: PipelineStats&) -> bool = "k_gfx_pipeline_stats_read";
 // Materializes the target-format variant before the first render pass. This
 // calls the live pipeline table and keeps the normal lazy bind path intact.
 extern fn warm_pipeline_into(p: Pipeline, desc: const PassDesc&) -> bool = "k_gfx_warm_pipeline";

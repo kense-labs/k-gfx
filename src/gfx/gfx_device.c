@@ -220,6 +220,14 @@ bool gfx_finish(void) {
     SDL_GPUFence *fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cb);
     if (!fence) return gfx_sdl_fail("submitting commands");
     bool ok = SDL_WaitForGPUFences(gfx.dev, true, &fence, 1);
+#ifdef SDL_PLATFORM_APPLE
+    /* SDL Metal's fence wait completes the GPU work but leaves submitted
+       command buffers on its cleanup list. Releasing the fence first lets
+       the next SubmitAndAcquireFence recycle it before that list is swept.
+       Drain the already completed work while its fence is still owned. */
+    if (ok && gfx.format == SDL_GPU_SHADERFORMAT_MSL)
+        ok = SDL_WaitForGPUIdle(gfx.dev);
+#endif
     SDL_ReleaseGPUFence(gfx.dev, fence);
     if (!ok) return gfx_sdl_fail("waiting for the GPU");
     gfx_staging_retire();
@@ -1435,6 +1443,55 @@ uint8_t k_gfx_native_heap_release(uint32_t heap) {
 #endif
 }
 
+static int32_t native_profile_begin(int64_t wait, int64_t signal, int64_t owner, int passes) {
+#if defined(SDL_PLATFORM_APPLE) || defined(_WIN32)
+    if (!gfx_native_stream_idle()) {
+        gfx_metal_record_failure(K_GFX_NATIVE_FAILURE_ENCODER_CONFLICT);
+        return -2;
+    }
+#ifdef SDL_PLATFORM_APPLE
+    if (passes) return gfx_metal_pass_profile_begin(wait, signal, owner);
+    return gfx_metal_profiled_begin(wait, signal, owner);
+#else
+    if (passes) return gfx_d3d12_pass_profile_begin(wait, signal, owner);
+    return gfx_d3d12_profiled_begin(wait, signal, owner);
+#endif
+#else
+    (void)wait; (void)signal; (void)owner; (void)passes;
+    return -1;
+#endif
+}
+
+int32_t k_gfx_native_profiled_begin(int64_t wait, int64_t signal, int64_t owner) {
+    return native_profile_begin(wait, signal, owner, 0);
+}
+
+int32_t k_gfx_native_pass_profile_begin(int64_t wait, int64_t signal, int64_t owner) {
+    return native_profile_begin(wait, signal, owner, 1);
+}
+
+int32_t k_gfx_native_get_gpu_pass(int64_t serial, int64_t owner, int32_t index, k_gfx_native_gpu_pass *out) {
+#if defined(SDL_PLATFORM_APPLE)
+    return gfx_metal_get_gpu_pass(serial, owner, index, out);
+#elif defined(_WIN32)
+    return gfx_d3d12_get_gpu_pass(serial, owner, index, out);
+#else
+    (void)serial; (void)owner; (void)index; (void)out;
+    return -1;
+#endif
+}
+
+int32_t k_gfx_native_get_gpu_sample(int64_t serial, int64_t owner, k_gfx_native_gpu_sample *out) {
+#if defined(SDL_PLATFORM_APPLE)
+    return gfx_metal_get_gpu_sample(serial, owner, out);
+#elif defined(_WIN32)
+    return gfx_d3d12_get_gpu_sample(serial, owner, out);
+#else
+    (void)serial; (void)owner; (void)out;
+    return -1;
+#endif
+}
+
 int32_t k_gfx_native_command_begin(int32_t queue, int64_t wait_serial,
                                    int64_t signal_serial, int64_t owner) {
 #if defined(SDL_PLATFORM_APPLE) || defined(_WIN32)
@@ -1687,7 +1744,17 @@ int32_t k_gfx_native_bind_interleave(uint32_t left, uint32_t right, uint32_t out
 }
 
 int32_t k_gfx_native_resource_readback(uint32_t resource, k_gfx_bytes data, int64_t owner) {
-#ifdef K_GFX_VULKAN
+#if defined(SDL_PLATFORM_APPLE) || defined(_WIN32)
+    if (!gfx_native_stream_idle()) {
+        gfx_metal_record_failure(K_GFX_NATIVE_FAILURE_ENCODER_CONFLICT);
+        return -2;
+    }
+#endif
+#if defined(SDL_PLATFORM_APPLE)
+    return gfx_metal_resource_readback(resource, data, owner);
+#elif defined(_WIN32)
+    return gfx_d3d12_resource_readback(resource, data, owner);
+#elif defined(K_GFX_VULKAN)
     return gfx_vk_resource_readback(resource, data, owner);
 #else
     (void)resource; (void)data; (void)owner;
@@ -1850,6 +1917,34 @@ uint8_t k_gfx_native_swapchain_available(void) {
 #endif
 }
 
+uint8_t k_gfx_native_window_resize(int32_t width, int32_t height, int64_t owner) {
+#if defined(SDL_PLATFORM_APPLE) || defined(_WIN32)
+    if (!gfx.window_only || !gfx.window || width <= 0 || height <= 0 ||
+        width > 16384 || height > 16384 || owner <= 0 ||
+        (SDL_GetWindowFlags(gfx.window) & SDL_WINDOW_FULLSCREEN)) return 0;
+#ifdef SDL_PLATFORM_APPLE
+    if (!gfx_metal_resize_ready(owner)) return 0;
+#else
+    if (!gfx_d3d12_resize_ready(owner)) return 0;
+#endif
+    if (!SDL_SetWindowSize(gfx.window, width, height)) return 0;
+    bool synced = SDL_SyncWindow(gfx.window);
+    int w, h, pw, ph;
+    if (!SDL_GetWindowSize(gfx.window, &w, &h) ||
+        !SDL_GetWindowSizeInPixels(gfx.window, &pw, &ph) || pw <= 0 || ph <= 0) return 0;
+    // The compositor may constrain the request. Never cache the requested
+    // dimensions in place of the actual pixel size.
+    gfx.width = pw;
+    gfx.height = ph;
+    gfx_update_input_scale();
+    gfx.expose = 3;
+    return synced && w == width && h == height;
+#else
+    (void)width; (void)height; (void)owner;
+    return 0;
+#endif
+}
+
 uint32_t k_gfx_native_swapchain_acquire(int32_t width, int32_t height, int64_t owner) {
 #if defined(SDL_PLATFORM_APPLE) || defined(_WIN32)
     return gfx_metal_swapchain_acquire(width, height, owner);
@@ -1866,6 +1961,23 @@ uint8_t k_gfx_native_swapchain_present(uint32_t resource, int64_t owner) {
     return gfx_metal_swapchain_present(resource, owner);
 #elif defined(K_GFX_VULKAN_FRAME)
     return gfx_vk_swapchain_present(resource, owner);
+#else
+    (void)resource; (void)owner;
+    return 0;
+#endif
+}
+
+uint8_t k_gfx_native_swapchain_present_capture(uint32_t resource, int64_t owner) {
+#if defined(SDL_PLATFORM_APPLE) || defined(_WIN32)
+    if (!gfx_native_stream_idle()) {
+        gfx_metal_record_failure(K_GFX_NATIVE_FAILURE_ENCODER_CONFLICT);
+        return 0;
+    }
+#if defined(SDL_PLATFORM_APPLE)
+    return gfx_metal_swapchain_present_capture(resource, owner);
+#else
+    return gfx_d3d12_swapchain_present_capture(resource, owner);
+#endif
 #else
     (void)resource; (void)owner;
     return 0;

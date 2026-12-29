@@ -23,6 +23,8 @@
 #include <d3dcompiler.h>
 
 #include "gfx_native_d3d12.h"
+#include "gfx_native_tokens.h"
+#include "gfx_native_indices.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -94,6 +96,8 @@ typedef struct {
     D3D12_CPU_DESCRIPTOR_HANDLE srv;
     UINT64 uploaded;
     float *materials;
+    uint8_t *indices;
+    native_index_cache index_cache;
     uint8_t ready[2048];
     uint8_t saved_ready;
     D3D12_RESOURCE_STATES saved_state;
@@ -131,13 +135,29 @@ typedef struct {
     ID3D12GraphicsCommandList *list;
     uint64_t public_serial, next_serial;
     uint64_t completed_serial;
+    // An executed list owns its references even if the subsequent Signal fails.
+    uint64_t unfenced_serial;
+    HANDLE event;
+    uint64_t armed_serial;
 } d3d12_queue;
 
 static ID3D12Resource *pending_upload;
 static ID3D12Device *g_device;
 static IDXGIFactory6 *g_factory;
+static IDXGIAdapter3 *g_memory_adapter;
+static ID3D12QueryHeap *g_timestamp_heap;
+static ID3D12Resource *g_timestamp_readback;
+static UINT64 g_timestamp_frequency;
+static int64_t g_profile_serial;
+static int g_profile_ready;
+enum { PROFILE_QUERIES = 2 + 2 * K_GFX_NATIVE_PASS_LIMIT };
+static int g_pass_profile;
+static int g_pass_count;
+static int g_pass_kinds[K_GFX_NATIVE_PASS_LIMIT];
 static d3d12_queue g_queues[D3D12_QUEUE_COUNT];
-static HANDLE g_fence_event;
+// The alias probe can fail after submission, before any resource slots exist.
+static ID3D12Resource *pending_probe_buffer, *pending_probe_alias;
+static ID3D12Heap *pending_probe_heap;
 static ID3D12DescriptorHeap *g_srv_heap;
 static ID3D12DescriptorHeap *g_default_table;
 static d3d12_table_slot *g_table;
@@ -163,7 +183,14 @@ static uint32_t g_swap_resources[D3D12_FRAME_COUNT];
 static int g_swap_width, g_swap_height;
 static int g_swap_available;
 static int g_present_pending;
-static int g_present_index;
+// Keep the DXGI buffer slots private. Issue a fresh public token on every
+// acquire, including after an abort or device recovery.
+static uint32_t g_drawable_token;
+static int g_drawable_submitted;
+static ID3D12Resource *g_drawable_capture;
+static int64_t g_capture_serial;
+static int g_capture_ready;
+static int g_drawable_slot = -1;
 static int g_active_queue = -1;
 static int64_t g_active_owner;
 static int64_t g_owner;
@@ -175,8 +202,11 @@ static int g_device_lost;
 static int g_fault_submit, g_fault_timeout, g_fault_heap, g_fault_device_lost;
 static int g_com_initialized;
 #ifdef K_GFX_D3D12_E2E
+ID3D12Device *gfx_d3d12_test_device(void) { return g_device; }
+ID3D12CommandQueue *gfx_d3d12_test_queue(int queue) { return g_queues[queue].queue; }
 static unsigned shader_mask;
-static int bad_shader, bad_pixel;
+static int bad_shader, bad_pixel, fail_registration;
+void gfx_d3d12_test_fail_registration(void) { fail_registration = 1; }
 #endif
 static int32_t g_failure_code;
 static int64_t g_failure_count;
@@ -236,22 +266,67 @@ static D3D12_RESOURCE_DESC texture_desc(int width, int height, int layers, int m
 static int queue_index(int queue) {
     return queue == QUEUE_COMPUTE ? QUEUE_COMPUTE : queue == QUEUE_DIRECT ? QUEUE_DIRECT : -1;
 }
-static int resource_index(uint32_t id) {
-    return id && id <= D3D12_MAX_RESOURCES && g_resources[id - 1].resource ? (int)id - 1 : -1;
+static uint32_t g_resource_tokens[D3D12_MAX_RESOURCES];
+static uint32_t g_pipeline_tokens[D3D12_MAX_PIPELINES];
+static uint32_t g_heap_tokens[D3D12_MAX_HEAPS];
+static uint32_t g_sampler_tokens[D3D12_MAX_SAMPLERS];
+static uint32_t g_table_tokens[D3D12_MAX_TABLES];
+
+#ifdef K_GFX_D3D12_E2E
+// Inspect retention while all public resource lookups are disabled.
+int gfx_d3d12_test_retained(uint32_t target, uint32_t pipeline, int compute) {
+    int pi = native_token_index(g_pipeline_tokens, D3D12_MAX_PIPELINES, pipeline);
+    int ri = compute ? native_token_index(g_resource_tokens, D3D12_MAX_RESOURCES, target)
+                     : (g_drawable_token == target && g_drawable_capture ? g_drawable_slot : -1);
+    return pi >= 0 && g_pipelines[pi].pso && ri >= 0 && g_resources[ri].resource;
 }
-static int heap_index(uint32_t id) {
-    return id && id <= D3D12_MAX_HEAPS && g_heaps[id - 1].heap ? (int)id - 1 : -1;
+#endif
+
+static int resource_index(uint32_t id) {
+    if (!gfx_d3d12_active()) return -1;
+    if (id && id == g_drawable_token) return g_drawable_slot;
+    int i = native_token_index(g_resource_tokens, D3D12_MAX_RESOURCES, id);
+    return i >= 0 && g_resources[i].resource && !g_resources[i].external ? i : -1;
 }
 static int pipeline_index(uint32_t id) {
-    return id && id <= D3D12_MAX_PIPELINES && g_pipelines[id - 1].pso ? (int)id - 1 : -1;
+    if (!gfx_d3d12_active()) return -1;
+    int i = native_token_index(g_pipeline_tokens, D3D12_MAX_PIPELINES, id);
+    return i >= 0 && g_pipelines[i].pso ? i : -1;
 }
+static int heap_index(uint32_t id) {
+    if (!gfx_d3d12_active()) return -1;
+    int i = native_token_index(g_heap_tokens, D3D12_MAX_HEAPS, id);
+    return i >= 0 && g_heaps[i].heap ? i : -1;
+}
+static int sampler_index(uint32_t id) {
+    if (!gfx_d3d12_active()) return -1;
+    int i = native_token_index(g_sampler_tokens, D3D12_MAX_SAMPLERS, id);
+    return i >= 0 && g_sampler_live[i] ? i : -1;
+}
+static int table_index(uint32_t id) {
+    if (!gfx_d3d12_active()) return -1;
+    int i = native_token_index(g_table_tokens, D3D12_MAX_TABLES, id);
+    return i >= 0 && g_tables[i].heap ? i : -1;
+}
+
 static int owner_ok(d3d12_resource_slot *r, int64_t owner) {
     return r && r->resource && r->owner == owner && owner > 0;
 }
 
-static void release_swapchain(void) {
+static void clear_drawable_capture(void) {
+    if (g_drawable_capture) ID3D12Resource_Release(g_drawable_capture);
+    g_drawable_capture = NULL;
+    g_capture_serial = 0;
+    g_capture_ready = 0;
+}
+
+static void release_backbuffers(void) {
+    clear_drawable_capture();
+    g_drawable_slot = -1;
+    g_drawable_token = 0;
+    g_swap_available = 0;
     for (int i = 0; i < D3D12_FRAME_COUNT; ++i) {
-        int idx = resource_index(g_swap_resources[i]);
+        int idx = (int)g_swap_resources[i] - 1;
         if (idx >= 0) {
             d3d12_resource_slot *r = &g_resources[idx];
             if (r->resource)
@@ -260,6 +335,9 @@ static void release_swapchain(void) {
         }
         g_swap_resources[i] = 0;
     }
+}
+static void release_swapchain(void) {
+    release_backbuffers();
     if (g_swapchain)
         IDXGISwapChain3_Release(g_swapchain);
     g_swapchain = NULL;
@@ -280,6 +358,7 @@ static void release_all_objects(void) {
     for (int i = 0; i < D3D12_MAX_RESOURCES; ++i) {
         if (g_resources[i].resource && !g_resources[i].external)
             ID3D12Resource_Release(g_resources[i].resource);
+        free(g_resources[i].indices);
         free(g_resources[i].materials);
         if (g_resources[i].heap)
             ID3D12Heap_Release(g_resources[i].heap);
@@ -300,42 +379,63 @@ static void release_all_objects(void) {
     g_table = NULL;
 }
 
+static int device_removed(void) {
+    return g_device && FAILED(ID3D12Device_GetDeviceRemovedReason(g_device));
+}
+
 static int wait_serial(int queue, uint64_t serial) {
     int qi = queue_index(queue);
     if (qi < 0 || !g_queues[qi].fence || serial == 0)
         return serial == 0;
-    UINT64 completed = g_queues[qi].fence->lpVtbl->GetCompletedValue(g_queues[qi].fence);
-    if (completed == UINT64_MAX) {
-        g_device_lost = 1;
-        return failure(FAILURE_DEVICE_LOST, 0);
+    d3d12_queue *q = &g_queues[qi];
+    ULONGLONG start = GetTickCount64();
+    for (;;) {
+        UINT64 completed = ID3D12Fence_GetCompletedValue(q->fence);
+        if (completed == UINT64_MAX) {
+            g_device_lost = 1;
+            return failure(FAILURE_DEVICE_LOST, 0);
+        }
+        if (completed >= serial) {
+            if (completed > q->completed_serial) q->completed_serial = completed;
+            if (completed >= q->armed_serial) q->armed_serial = 0;
+            return 1;
+        }
+        // A timeout does not cancel SetEventOnCompletion. Reuse an outstanding
+        // registration for this value. A late wake is only a hint to recheck
+        // the fence, and never restarts the original timeout.
+        if (q->armed_serial != serial) {
+            HRESULT hr;
+#ifdef K_GFX_D3D12_E2E
+            if (fail_registration) {
+                fail_registration = 0;
+                hr = E_OUTOFMEMORY;
+            } else
+#endif
+            {
+                hr = ID3D12Fence_SetEventOnCompletion(q->fence, serial, q->event);
+            }
+            if (FAILED(hr)) {
+                if (device_removed()) g_device_lost = 1;
+                return failure(g_device_lost ? FAILURE_DEVICE_LOST : FAILURE_SUBMIT, 0);
+            }
+            q->armed_serial = serial;
+        }
+        ULONGLONG elapsed = GetTickCount64() - start;
+        if (elapsed >= D3D12_TIMEOUT_MS) return failure(FAILURE_FENCE_TIMEOUT, 0);
+        DWORD result = WaitForSingleObject(q->event, D3D12_TIMEOUT_MS - (DWORD)elapsed);
+        if (result != WAIT_OBJECT_0 && result != WAIT_TIMEOUT)
+            return failure(FAILURE_SUBMIT, 0);
     }
-    if (completed >= serial) {
-        if (completed > g_queues[qi].completed_serial)
-            g_queues[qi].completed_serial = completed;
-        return 1;
-    }
-
-    if (FAILED(ID3D12Fence_SetEventOnCompletion(g_queues[qi].fence, serial, g_fence_event)))
-        return failure(FAILURE_SUBMIT, 0);
-    DWORD result = WaitForSingleObject(g_fence_event, D3D12_TIMEOUT_MS);
-    if (result != WAIT_OBJECT_0)
-        return failure(FAILURE_FENCE_TIMEOUT, 0);
-    completed = ID3D12Fence_GetCompletedValue(g_queues[qi].fence);
-    if (completed == UINT64_MAX) {
-        g_device_lost = 1;
-        return failure(FAILURE_DEVICE_LOST, 0);
-    }
-    if (completed < serial)
-        return failure(FAILURE_FENCE_TIMEOUT, 0);
-    if (completed > g_queues[qi].completed_serial)
-        g_queues[qi].completed_serial = completed;
-    return 1;
 }
 static int signal_queue(int queue, uint64_t serial) {
     int qi = queue_index(queue);
     if (qi < 0 || !g_queues[qi].queue || !g_queues[qi].fence)
         return failure(FAILURE_INVALID, 0);
     UINT64 actual_serial = serial <= g_queues[qi].next_serial ? g_queues[qi].next_serial + 1 : serial;
+#ifdef K_GFX_D3D12_E2E
+    static int fail_signal;
+    if (fault_once("signal_once", &fail_signal)) return failure(FAILURE_SUBMIT, 0);
+#endif
     HRESULT hr = ID3D12CommandQueue_Signal(g_queues[qi].queue, g_queues[qi].fence, actual_serial);
     if (FAILED(hr)) {
         if (g_device && FAILED(ID3D12Device_GetDeviceRemovedReason(g_device)))
@@ -343,6 +443,7 @@ static int signal_queue(int queue, uint64_t serial) {
         return failure(g_device_lost ? FAILURE_DEVICE_LOST : FAILURE_SUBMIT, 0);
     }
     g_queues[qi].next_serial = actual_serial;
+    g_queues[qi].unfenced_serial = 0;
     return 1;
 }
 static int command_reset(int qi) {
@@ -362,7 +463,10 @@ static int command_close_execute(int qi, uint64_t serial) {
         return failure(FAILURE_SUBMIT, 0);
     ID3D12CommandList *lists[1] = {(ID3D12CommandList *)g_queues[qi].list};
     ID3D12CommandQueue_ExecuteCommandLists(g_queues[qi].queue, 1, lists);
-    return signal_queue(qi, serial);
+    g_queues[qi].unfenced_serial = serial;
+    if (signal_queue(qi, serial)) return 1;
+    g_probe_ok = 0;
+    return 0;
 }
 
 static int create_descriptor_heaps(void) {
@@ -456,8 +560,24 @@ static int create_device_objects(void) {
         adapter = NULL;
     }
 #endif
-    if (adapter)
+    if (adapter) {
+#ifdef K_GFX_D3D12_E2E
+        // Record the adapter that actually created the test device, including
+        // devices selected again during recovery on multi-adapter hosts.
+        DXGI_ADAPTER_DESC1 selected;
+        if (FAILED(IDXGIAdapter1_GetDesc1(adapter, &selected))) {
+            IDXGIAdapter1_Release(adapter);
+            return failure(FAILURE_DEVICE_LOST, 0);
+        }
+        printf("adapter vendor=%04x device=%04x software=%d dedicated_bytes=%llu\n",
+               selected.VendorId, selected.DeviceId, !!(selected.Flags & DXGI_ADAPTER_FLAG_SOFTWARE),
+               (unsigned long long)selected.DedicatedVideoMemory);
+#endif
+        // Diagnostics are optional. Missing DXGI accounting never enables
+        // a synthetic memory estimate or disables ordinary rendering.
+        IDXGIAdapter1_QueryInterface(adapter, &IID_IDXGIAdapter3, (void **)&g_memory_adapter);
         IDXGIAdapter1_Release(adapter);
+    }
     if (!g_device)
         return failure(FAILURE_DEVICE_LOST, 0);
     for (int i = 0; i < D3D12_QUEUE_COUNT; ++i) {
@@ -481,9 +601,10 @@ static int create_device_objects(void) {
         ID3D12GraphicsCommandList_Close(g_queues[i].list);
         g_queues[i].public_serial = g_queues[i].next_serial = 0;
         g_queues[i].completed_serial = 0;
+        g_queues[i].event = CreateEventA(NULL, FALSE, FALSE, NULL);
+        if (!g_queues[i].event) return 0;
     }
-    g_fence_event = CreateEventA(NULL, FALSE, FALSE, NULL);
-    if (!g_fence_event || !create_descriptor_heaps())
+    if (!create_descriptor_heaps())
         return 0;
     return 1;
 }
@@ -523,9 +644,9 @@ static int probe_real_objects(void) {
     barrier.Aliasing.pResourceAfter = alias;
     ID3D12GraphicsCommandList_ResourceBarrier(g_queues[QUEUE_DIRECT].list, 1, &barrier);
     if (!command_close_execute(QUEUE_DIRECT, 1) || !wait_serial(QUEUE_DIRECT, 1)) {
-        ID3D12Resource_Release(alias);
-        ID3D12Resource_Release(buffer);
-        ID3D12Heap_Release(heap);
+        pending_probe_alias = alias;
+        pending_probe_buffer = buffer;
+        pending_probe_heap = heap;
         return 0;
     }
     ID3D12Resource_Release(alias);
@@ -540,10 +661,11 @@ static int probe_real_objects(void) {
     return g_srv_heap && g_rtv_heap && g_dsv_heap && g_sampler_heap;
 }
 
+static int release_device(void);
+
 int gfx_d3d12_init(void) {
-    if (g_probe_ok && g_device && !g_device_lost)
-        return 1;
-    gfx_d3d12_shutdown();
+    if (gfx_d3d12_active()) return 1;
+    if (!release_device()) return 0;
     {
         HRESULT com = CoInitializeEx(NULL, COINIT_MULTITHREADED);
         g_com_initialized = SUCCEEDED(com) ? 1 : 0;
@@ -567,15 +689,40 @@ int gfx_d3d12_init(void) {
         g_queues[i].public_serial = 0;
     return 1;
 }
-void gfx_d3d12_shutdown(void) {
+// Only the runtime can confirm removal. A Present error, an injected
+// failure or a timeout may leave a healthy queue executing submitted work.
+static int drain_queues(void) {
+    if (device_removed()) return 1;
+    for (int i = 0; i < D3D12_QUEUE_COUNT; ++i) {
+        d3d12_queue *q = &g_queues[i];
+        if (q->unfenced_serial && !signal_queue(i, q->unfenced_serial))
+            return device_removed();
+        if (q->next_serial && !wait_serial(i, q->next_serial))
+            return device_removed();
+    }
+    return 1;
+}
+
+static int release_device(void) {
     if (g_active_queue >= 0)
         gfx_d3d12_command_abort();
-    if (!g_device_lost && g_fence_event) {
-        for (int i = 0; i < D3D12_QUEUE_COUNT; ++i)
-            if (g_queues[i].next_serial)
-                (void)wait_serial(i, g_queues[i].next_serial);
-    }
+    // Keep the entire generation intact on failure. No public handles can
+    // be used until a later recovery has safely retired both queues.
     g_probe_ok = 0;
+    if (!drain_queues()) return 0;
+    if (pending_probe_alias) ID3D12Resource_Release(pending_probe_alias);
+    if (pending_probe_buffer) ID3D12Resource_Release(pending_probe_buffer);
+    if (pending_probe_heap) ID3D12Heap_Release(pending_probe_heap);
+    pending_probe_alias = pending_probe_buffer = NULL;
+    pending_probe_heap = NULL;
+    if (g_memory_adapter) IDXGIAdapter3_Release(g_memory_adapter);
+    if (g_timestamp_heap) ID3D12QueryHeap_Release(g_timestamp_heap);
+    if (g_timestamp_readback) ID3D12Resource_Release(g_timestamp_readback);
+    g_memory_adapter = NULL;
+    g_timestamp_heap = NULL;
+    g_timestamp_readback = NULL;
+    g_timestamp_frequency = 0;
+    g_profile_serial = 0;
     g_active_queue = -1;
     g_encoder_kind = 0;
     g_owner = 0;
@@ -610,11 +757,9 @@ void gfx_d3d12_shutdown(void) {
         g_queues[i].fence = NULL;
         if (g_queues[i].queue)
             ID3D12CommandQueue_Release(g_queues[i].queue);
-        g_queues[i].queue = NULL;
+        if (g_queues[i].event) CloseHandle(g_queues[i].event);
+        memset(&g_queues[i], 0, sizeof g_queues[i]);
     }
-    if (g_fence_event)
-        CloseHandle(g_fence_event);
-    g_fence_event = NULL;
     if (g_device)
         ID3D12Device_Release(g_device);
     g_device = NULL;
@@ -627,13 +772,58 @@ void gfx_d3d12_shutdown(void) {
         CoUninitialize();
         g_com_initialized = 0;
     }
+    return 1;
 }
+
+void gfx_d3d12_shutdown(void) {
+    // The caller may destroy its window even if retirement needs a retry.
+    g_hwnd = NULL;
+    (void)release_device();
+}
+
 int gfx_d3d12_active(void) { return g_probe_ok && g_device && !g_device_lost; }
 int gfx_d3d12_command_active(void) { return g_active_queue >= 0; }
 int64_t gfx_d3d12_next_serial(void) {
     return gfx_d3d12_active() ? (int64_t)(g_queues[QUEUE_DIRECT].public_serial + 1) : 0;
 }
 
+static int bind_backbuffers(void) {
+    for (int i = 0; i < D3D12_FRAME_COUNT; ++i) {
+        ID3D12Resource *back = NULL;
+        if (FAILED(IDXGISwapChain3_GetBuffer(g_swapchain, i, &IID_ID3D12Resource, (void **)&back)))
+            goto fail;
+        int slot = -1;
+        for (int j = 0; j < D3D12_MAX_RESOURCES; ++j)
+            if (!g_resources[j].resource) {
+                slot = j;
+                break;
+            }
+        if (slot < 0) {
+            ID3D12Resource_Release(back);
+            goto fail;
+        }
+        d3d12_resource_slot *r = &g_resources[slot];
+        memset(r, 0, sizeof *r);
+        r->resource = back;
+        r->external = 1;
+        r->kind = RESOURCE_TEXTURE;
+        r->width = g_swap_width;
+        r->height = g_swap_height;
+        r->layers = 1;
+        r->mips = 1;
+        r->state = D3D12_RESOURCE_STATE_PRESENT;
+
+        r->rtv = descriptor_at(g_rtv_heap, g_rtv_increment, slot);
+        r->has_rtv = 1;
+        ID3D12Device_CreateRenderTargetView(g_device, back, NULL, r->rtv);
+        g_swap_resources[i] = (uint32_t)slot + 1;
+    }
+    g_swap_available = 1;
+    return 1;
+fail:
+    release_swapchain();
+    return failure(FAILURE_SWAPCHAIN, 0);
+}
 static int create_swapchain(int width, int height) {
     if (!g_hwnd || !g_device || !g_queues[QUEUE_DIRECT].queue)
         return 0;
@@ -658,39 +848,37 @@ static int create_swapchain(int width, int height) {
     IDXGISwapChain1_Release(sc1);
     g_swap_width = d.Width;
     g_swap_height = d.Height;
-    for (int i = 0; i < D3D12_FRAME_COUNT; ++i) {
-        ID3D12Resource *back = NULL;
-        if (FAILED(IDXGISwapChain3_GetBuffer(g_swapchain, i, &IID_ID3D12Resource, (void **)&back)))
-            return 0;
-        int slot = -1;
-        for (int j = 0; j < D3D12_MAX_RESOURCES; ++j)
-            if (!g_resources[j].resource) {
-                slot = j;
-                break;
-            }
-        if (slot < 0) {
-            ID3D12Resource_Release(back);
-            return 0;
-        }
-        d3d12_resource_slot *r = &g_resources[slot];
-        memset(r, 0, sizeof *r);
-        r->resource = back;
-        r->external = 1;
-        r->kind = RESOURCE_TEXTURE;
-        r->width = g_swap_width;
-        r->height = g_swap_height;
-        r->layers = 1;
-        r->mips = 1;
-        r->state = D3D12_RESOURCE_STATE_PRESENT;
-
-        r->rtv = descriptor_at(g_rtv_heap, g_rtv_increment, slot);
-        r->has_rtv = 1;
-        ID3D12Device_CreateRenderTargetView(g_device, back, NULL, r->rtv);
-        g_swap_resources[i] = (uint32_t)slot + 1;
-    }
-    g_swap_available = 1;
-    return 1;
+    return bind_backbuffers();
 }
+
+static int resize_swapchain(int width, int height) {
+    // Caller has retired the direct queue and holds no drawable. DXGI
+    // requires all application references to old buffers to be dropped.
+    release_backbuffers();
+    HRESULT hr = IDXGISwapChain3_ResizeBuffers(g_swapchain, D3D12_FRAME_COUNT,
+                                               (UINT)width, (UINT)height,
+                                               DXGI_FORMAT_R8G8B8A8_UNORM, 0);
+    if (FAILED(hr)) {
+        if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
+            g_device_lost = 1;
+            return failure(FAILURE_DEVICE_LOST, 0);
+        }
+        // On failure DXGI retains the previous dimensions. Restore the old
+        // bindings for a later retry, but never return a mismatched target.
+        (void)bind_backbuffers();
+        return failure(FAILURE_SWAPCHAIN, 0);
+    }
+    g_swap_width = width;
+    g_swap_height = height;
+    return bind_backbuffers();
+}
+
+int gfx_d3d12_resize_ready(int64_t owner) {
+    return gfx_d3d12_swapchain_available() && owner > 0 && owner == g_owner &&
+           g_active_queue < 0 && !g_drawable_token &&
+           g_queues[QUEUE_DIRECT].next_serial <= g_queues[QUEUE_DIRECT].completed_serial;
+}
+
 int gfx_d3d12_attach_layer(void *hwnd, int32_t width, int32_t height) {
     g_hwnd = (HWND)hwnd;
     return g_hwnd && gfx_d3d12_active() && create_swapchain(width, height);
@@ -701,30 +889,29 @@ uint32_t gfx_d3d12_swapchain_acquire(int32_t width, int32_t height, int64_t owne
         return 0;
     if (width <= 0 || height <= 0 || owner != g_owner || fault_once("swapchain_once", &g_fault_swap))
         return failure(FAILURE_SWAPCHAIN, 0);
-    for (int i = 0; i < D3D12_FRAME_COUNT; i++) {
-        int j = resource_index(g_swap_resources[i]);
-        if (j >= 0 && g_resources[j].owner)
-            return 0;
-    }
+    if (g_drawable_token || !native_token_available())
+        return failure(FAILURE_RESOURCE_IN_USE, 0);
     if (width != g_swap_width || height != g_swap_height) {
         if (g_queues[QUEUE_DIRECT].next_serial &&
             !wait_serial(QUEUE_DIRECT, g_queues[QUEUE_DIRECT].next_serial))
             return 0;
-        if (!create_swapchain(width, height))
+        if (!resize_swapchain(width, height))
             return 0;
     }
     UINT index = IDXGISwapChain3_GetCurrentBackBufferIndex(g_swapchain);
     if (index >= D3D12_FRAME_COUNT)
         return 0;
-    uint32_t id = g_swap_resources[index];
-    int idx = resource_index(id);
+    int idx = (int)g_swap_resources[index] - 1;
     if (idx < 0 || g_resources[idx].owner != 0)
         return 0;
     g_resources[idx].owner = owner;
+    g_resources[idx].ready[0] = 0;
     g_resources[idx].state = D3D12_RESOURCE_STATE_PRESENT;
-    g_present_index = (int)index;
+    g_drawable_slot = idx;
+    g_drawable_submitted = 0;
+    (void)native_issue_token(&g_drawable_token, 0);
     g_present_pending = 0;
-    return id;
+    return g_drawable_token;
 }
 static int transition_resource(d3d12_resource_slot *r, D3D12_RESOURCE_STATES state) {
     if (!r || !r->resource || g_active_queue < 0 || r->state == state)
@@ -740,20 +927,78 @@ static int transition_resource(d3d12_resource_slot *r, D3D12_RESOURCE_STATES sta
     r->state = state;
     return 1;
 }
-uint8_t gfx_d3d12_swapchain_present(uint32_t resource, int64_t owner) {
+static UINT readback_pitch(const d3d12_resource_slot *r) {
+    UINT row = (UINT)r->width * 4;
+    return (row + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1) & ~(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1);
+}
+
+static ID3D12Resource *new_readback_buffer(const d3d12_resource_slot *r) {
+    UINT64 bytes = (UINT64)readback_pitch(r) * r->height;
+    D3D12_HEAP_PROPERTIES props = heap_properties(D3D12_HEAP_TYPE_READBACK);
+    D3D12_RESOURCE_DESC desc = buffer_desc(bytes);
+    ID3D12Resource *buffer = NULL;
+    if (FAILED(ID3D12Device_CreateCommittedResource(g_device, &props, D3D12_HEAP_FLAG_NONE, &desc,
+                D3D12_RESOURCE_STATE_COPY_DEST, NULL, &IID_ID3D12Resource, (void **)&buffer)))
+        return NULL;
+    return buffer;
+}
+
+static void record_readback(d3d12_resource_slot *r, ID3D12Resource *buffer) {
+    UINT pitch = readback_pitch(r);
+    transition_resource(r, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    D3D12_TEXTURE_COPY_LOCATION src = {0}, dst = {0};
+    src.pResource = r->resource;
+    src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    dst.pResource = buffer;
+    dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    D3D12_SUBRESOURCE_FOOTPRINT footprint = {DXGI_FORMAT_R8G8B8A8_UNORM, (UINT)r->width, (UINT)r->height, 1, pitch};
+    dst.PlacedFootprint.Footprint = footprint;
+    ID3D12GraphicsCommandList_CopyTextureRegion(g_queues[0].list, &dst, 0, 0, 0, &src, NULL);
+}
+
+static int unpack_readback(const d3d12_resource_slot *r, ID3D12Resource *buffer, k_gfx_bytes data) {
+    UINT row = (UINT)r->width * 4;
+    UINT pitch = readback_pitch(r);
+    D3D12_RANGE range = {0, (SIZE_T)pitch * r->height}, written = {0, 0};
+    uint8_t *mapped = NULL;
+    if (FAILED(ID3D12Resource_Map(buffer, 0, &range, (void **)&mapped)))
+        return failure(FAILURE_INVALID, 0);
+    for (int y = 0; y < r->height; ++y)
+        memcpy(data.data + (size_t)y * row, mapped + (size_t)y * pitch, row);
+    ID3D12Resource_Unmap(buffer, 0, &written);
+    return 1;
+}
+
+static uint8_t present_drawable(uint32_t resource, int64_t owner, int capture) {
     int idx = resource_index(resource);
     if (!g_swap_available || idx < 0 || !owner_ok(&g_resources[idx], owner) || g_active_queue != QUEUE_DIRECT)
         return 0;
     if (g_encoder_kind || g_active_owner != owner || g_present_pending || !g_resources[idx].external)
         return 0;
+    if (capture) {
+        d3d12_resource_slot *r = &g_resources[idx];
+        if (!gfx_d3d12_active() || !r->ready[0] || g_drawable_capture ||
+            r->state != D3D12_RESOURCE_STATE_RENDER_TARGET)
+            return failure(FAILURE_INVALID, 0);
+        g_drawable_capture = new_readback_buffer(r);
+        if (!g_drawable_capture) return failure(FAILURE_HEAP_ALLOC, 0);
+        record_readback(r, g_drawable_capture);
+        g_capture_serial = g_active_signal;
+        g_capture_ready = 0;
+    }
     transition_resource(&g_resources[idx], D3D12_RESOURCE_STATE_PRESENT);
     g_present_pending = 1;
     return 1;
 }
+uint8_t gfx_d3d12_swapchain_present(uint32_t resource, int64_t owner) {
+    return present_drawable(resource, owner, 0);
+}
+uint8_t gfx_d3d12_swapchain_present_capture(uint32_t resource, int64_t owner) {
+    return present_drawable(resource, owner, 1);
+}
 uint8_t gfx_d3d12_recover(int32_t width, int32_t height) {
     HWND hwnd = g_hwnd;
-    gfx_d3d12_shutdown();
-    if (!gfx_d3d12_init())
+    if (!release_device() || !gfx_d3d12_init())
         return 0;
     if (hwnd && !gfx_d3d12_attach_layer(hwnd, width, height)) {
         gfx_d3d12_shutdown();
@@ -788,7 +1033,14 @@ int gfx_d3d12_fence_wait(int queue, int64_t serial) {
     }
     if (fault_once("fence_timeout_once", &g_fault_timeout))
         return failure(FAILURE_FENCE_TIMEOUT, 0);
-    return wait_serial(qi, g_queues[qi].next_serial);
+    int completed = wait_serial(qi, g_queues[qi].next_serial);
+    if (!completed && g_failure_code != FAILURE_FENCE_TIMEOUT) return -3;
+    if (completed && qi == QUEUE_DIRECT && g_drawable_submitted && g_drawable_capture &&
+        serial == g_capture_serial)
+        g_capture_ready = 1;
+    if (completed && qi == QUEUE_DIRECT && serial == g_profile_serial)
+        g_profile_ready = 1;
+    return completed;
 }
 int gfx_d3d12_queue_submit(int queue, int64_t wait, int64_t signal) {
     int qi = queue_index(queue);
@@ -797,6 +1049,7 @@ int gfx_d3d12_queue_submit(int queue, int64_t wait, int64_t signal) {
         return failure(FAILURE_INVALID, -2);
     if (!command_reset(qi) || !command_close_execute(qi, g_queues[qi].next_serial + 1))
         return -3;
+    if (qi == QUEUE_DIRECT) g_profile_serial = 0;
     g_queues[qi].public_serial = signal;
     return 1;
 }
@@ -804,6 +1057,8 @@ int32_t gfx_d3d12_command_begin(int queue, int64_t wait, int64_t signal, int64_t
     int qi = queue_index(queue);
     if (!gfx_d3d12_active() || qi < 0 || owner <= 0 || wait < 0 || signal <= wait || g_active_queue >= 0)
         return failure(FAILURE_INVALID, -2);
+    if (g_drawable_token && g_drawable_submitted)
+        return failure(FAILURE_RESOURCE_IN_USE, -2);
     if (owner != g_owner || (UINT64)wait > g_queues[qi].public_serial ||
         (UINT64)signal <= g_queues[qi].public_serial)
         return failure(FAILURE_INVALID, -2);
@@ -813,6 +1068,7 @@ int32_t gfx_d3d12_command_begin(int queue, int64_t wait, int64_t signal, int64_t
     }
     if (!command_reset(qi))
         return -3;
+    if (qi == QUEUE_DIRECT) g_profile_serial = 0;
     g_active_queue = qi;
     g_active_owner = owner;
     g_active_wait = wait;
@@ -820,16 +1076,126 @@ int32_t gfx_d3d12_command_begin(int queue, int64_t wait, int64_t signal, int64_t
     g_encoder_kind = 0;
     return 1;
 }
+// A frame pair followed by pass pairs. command_reset waits for the preceding
+// submission before reusing its allocator and these query slots.
+static int create_timestamps(void) {
+    if (g_timestamp_heap) return 1;
+    if (!g_memory_adapter ||
+        FAILED(ID3D12CommandQueue_GetTimestampFrequency(g_queues[QUEUE_DIRECT].queue,
+                                                       &g_timestamp_frequency)) ||
+        !g_timestamp_frequency) return 0;
+    D3D12_QUERY_HEAP_DESC desc = {D3D12_QUERY_HEAP_TYPE_TIMESTAMP, PROFILE_QUERIES, 0};
+    ID3D12QueryHeap *heap = NULL;
+    if (FAILED(ID3D12Device_CreateQueryHeap(g_device, &desc, &IID_ID3D12QueryHeap,
+                                           (void **)&heap))) return 0;
+    D3D12_HEAP_PROPERTIES props = heap_properties(D3D12_HEAP_TYPE_READBACK);
+    D3D12_RESOURCE_DESC buffer = buffer_desc(PROFILE_QUERIES * sizeof(UINT64));
+    if (FAILED(ID3D12Device_CreateCommittedResource(g_device, &props, D3D12_HEAP_FLAG_NONE,
+                &buffer, D3D12_RESOURCE_STATE_COPY_DEST, NULL, &IID_ID3D12Resource,
+                (void **)&g_timestamp_readback))) {
+        ID3D12QueryHeap_Release(heap);
+        return 0;
+    }
+    g_timestamp_heap = heap;
+    return 1;
+}
+
+int32_t gfx_d3d12_profiled_begin(int64_t wait, int64_t signal, int64_t owner) {
+    if (!gfx_d3d12_active() || g_active_queue >= 0 || owner <= 0 || owner != g_owner) return -2;
+    if (!create_timestamps()) return -1;
+    int result = gfx_d3d12_command_begin(QUEUE_DIRECT, wait, signal, owner);
+    if (result == 1) {
+        g_pass_profile = 0;
+        g_pass_count = 0;
+        g_profile_serial = signal;
+        g_profile_ready = 0;
+        ID3D12GraphicsCommandList_EndQuery(g_queues[QUEUE_DIRECT].list, g_timestamp_heap,
+                                           D3D12_QUERY_TYPE_TIMESTAMP, 0);
+    }
+    return result;
+}
+
+int32_t gfx_d3d12_pass_profile_begin(int64_t wait, int64_t signal, int64_t owner) {
+    int32_t result = gfx_d3d12_profiled_begin(wait, signal, owner);
+    if (result == 1) g_pass_profile = 1;
+    return result;
+}
+
+static int profile_pass_active(void) {
+    return g_active_queue == QUEUE_DIRECT && g_pass_profile && g_profile_serial > 0 &&
+           g_profile_serial == g_active_signal;
+}
+
+static int start_pass_timestamp(int kind) {
+    if (!profile_pass_active()) return 1;
+    if (g_pass_count == K_GFX_NATIVE_PASS_LIMIT) return failure(FAILURE_INVALID, 0);
+    ID3D12GraphicsCommandList_EndQuery(g_queues[QUEUE_DIRECT].list, g_timestamp_heap,
+                                       D3D12_QUERY_TYPE_TIMESTAMP, 2u + 2u * (UINT)g_pass_count);
+    g_pass_kinds[g_pass_count++] = kind;
+    return 1;
+}
+
+static int64_t timestamp_duration(UINT first) {
+    UINT64 ticks[2];
+    SIZE_T offset = (SIZE_T)first * sizeof(UINT64);
+    D3D12_RANGE read = {offset, offset + sizeof ticks}, written = {0, 0};
+    void *mapped = NULL;
+    if (FAILED(ID3D12Resource_Map(g_timestamp_readback, 0, &read, &mapped))) return -3;
+    memcpy(ticks, (const uint8_t *)mapped + offset, sizeof ticks);
+    ID3D12Resource_Unmap(g_timestamp_readback, 0, &written);
+    if (ticks[1] <= ticks[0] || !g_timestamp_frequency) {
+        fprintf(stderr, "D3D12 operation=timestamp_duration code=-1 serial=%lld query=%u "
+                        "first=%llu last=%llu frequency=%llu impact=sample_unavailable\n",
+                (long long)g_profile_serial, first, (unsigned long long)ticks[0],
+                (unsigned long long)ticks[1], (unsigned long long)g_timestamp_frequency);
+        return -1;
+    }
+    double ns = (double)(ticks[1] - ticks[0]) * 1e9 / (double)g_timestamp_frequency;
+    return ns >= 1 && ns < (double)INT64_MAX ? (int64_t)ns : -1;
+}
+
+int32_t gfx_d3d12_get_gpu_pass(int64_t serial, int64_t owner, int32_t index, k_gfx_native_gpu_pass *out) {
+    if (!gfx_d3d12_active() || !out || serial <= 0 || serial != g_profile_serial ||
+        owner <= 0 || owner != g_owner || !g_timestamp_readback || !g_pass_profile ||
+        index < 0 || index >= g_pass_count) return -2;
+    if (!g_profile_ready || g_active_queue == QUEUE_DIRECT) return 0;
+    int64_t ns = timestamp_duration(2u + 2u * (UINT)index);
+    if (ns <= 0) return (int32_t)ns;
+    *out = (k_gfx_native_gpu_pass){serial, index, g_pass_count, g_pass_kinds[index], ns, -1, -1};
+    return 1;
+}
+
+int32_t gfx_d3d12_get_gpu_sample(int64_t serial, int64_t owner, k_gfx_native_gpu_sample *out) {
+    if (!gfx_d3d12_active() || !out || serial <= 0 || serial != g_profile_serial ||
+        owner <= 0 || owner != g_owner || !g_timestamp_readback || !g_memory_adapter) return -2;
+    if (!g_profile_ready || g_active_queue == QUEUE_DIRECT) return 0;
+    DXGI_QUERY_VIDEO_MEMORY_INFO info;
+    if (FAILED(IDXGIAdapter3_QueryVideoMemoryInfo(g_memory_adapter, 0,
+                DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)) ||
+        !info.CurrentUsage || !info.Budget || info.CurrentUsage > INT64_MAX ||
+        info.Budget > INT64_MAX) return -1;
+    int64_t ns = timestamp_duration(0);
+    if (ns <= 0) return (int32_t)ns;
+    *out = (k_gfx_native_gpu_sample){serial, ns,
+                                     (int64_t)info.CurrentUsage, (int64_t)info.Budget};
+    return 1;
+}
+
 void gfx_d3d12_command_abort(void) {
+    if (g_active_queue == QUEUE_DIRECT) g_profile_serial = 0;
     if (g_active_queue >= 0) {
         for (int i = 0; i < D3D12_MAX_RESOURCES; i++) {
             g_resources[i].state = g_resources[i].saved_state;
             g_resources[i].ready[0] = g_resources[i].saved_ready;
-            if (g_resources[i].external)
-                g_resources[i].owner = 0;
         }
         ID3D12GraphicsCommandList_Close(g_queues[g_active_queue].list);
         g_active_queue = -1;
+    }
+    if (g_drawable_token && !g_drawable_submitted) {
+        clear_drawable_capture();
+        g_resources[g_drawable_slot].owner = 0;
+        g_drawable_slot = -1;
+        g_drawable_token = 0;
     }
     g_active_owner = 0;
     g_active_wait = 0;
@@ -840,6 +1206,10 @@ void gfx_d3d12_command_abort(void) {
 int32_t gfx_d3d12_encoder_end(void) {
     if (g_active_queue < 0 || !g_encoder_kind)
         return failure(FAILURE_INVALID, -2);
+    if (profile_pass_active()) {
+        ID3D12GraphicsCommandList_EndQuery(g_queues[QUEUE_DIRECT].list, g_timestamp_heap,
+                D3D12_QUERY_TYPE_TIMESTAMP, 1u + 2u * (UINT)g_pass_count);
+    }
     if (g_encoder_kind == 1)
         g_resources[g_target].ready[0] = 1;
     g_encoder_kind = 0;
@@ -849,22 +1219,41 @@ int32_t gfx_d3d12_command_end(void) {
     if (g_active_queue < 0 || g_encoder_kind)
         return failure(FAILURE_INVALID, -2);
     int qi = g_active_queue;
+    if (qi == QUEUE_DIRECT && g_drawable_token && !g_present_pending)
+        return failure(FAILURE_SWAPCHAIN, -2);
     uint64_t signal = (uint64_t)g_active_signal;
     if (fault_once("submit_once", &g_fault_submit)) {
         gfx_d3d12_command_abort();
         return failure(FAILURE_SUBMIT, -2);
     }
+    if (qi == QUEUE_DIRECT && g_profile_serial == (int64_t)signal) {
+        ID3D12GraphicsCommandList_EndQuery(g_queues[qi].list, g_timestamp_heap,
+                                           D3D12_QUERY_TYPE_TIMESTAMP, 1);
+        ID3D12GraphicsCommandList_ResolveQueryData(g_queues[qi].list, g_timestamp_heap,
+                D3D12_QUERY_TYPE_TIMESTAMP, 0, 2u + 2u * (UINT)g_pass_count, g_timestamp_readback, 0);
+    }
     int ok = command_close_execute(qi, g_queues[qi].next_serial + 1);
     if (ok)
         g_queues[qi].public_serial = signal;
-    else
-        g_device_lost = 1;
+    else {
+        g_probe_ok = 0;
+        if (qi == QUEUE_DIRECT && g_drawable_token && g_queues[qi].unfenced_serial)
+            g_drawable_submitted = 1;
+    }
     if (ok && g_present_pending && g_swapchain) {
-        HRESULT hr = IDXGISwapChain3_Present(g_swapchain, 1, 0);
+        g_drawable_submitted = 1;
+        HRESULT hr;
+#ifdef K_GFX_D3D12_E2E
+        static int fail_present;
+        if (fault_once("present_once", &fail_present)) hr = E_FAIL;
+        else
+#endif
+            hr = IDXGISwapChain3_Present(g_swapchain, 1, 0);
         if (FAILED(hr)) {
             g_present_pending = 0;
-            g_device_lost = 1;
-            failure_void(FAILURE_SWAPCHAIN);
+            g_probe_ok = 0;
+            g_device_lost = device_removed();
+            failure_void(g_device_lost ? FAILURE_DEVICE_LOST : FAILURE_SWAPCHAIN);
             ok = 0;
         }
     }
@@ -879,6 +1268,7 @@ int32_t gfx_d3d12_command_end(void) {
 
 static int create_placed_resource(int kind, int width, int height, int layers, int mips, int srgb,
                                   UINT64 bytes, int64_t owner, uint32_t *out) {
+    if (!native_token_available()) return failure(FAILURE_RESOURCE_IN_USE, 0);
     if (!gfx_d3d12_active() || g_active_queue >= 0 || width < 1 || height < 1 || width > 16384 ||
         height > 16384 || layers < 1 || layers > 2048 || owner <= 0 || bytes == 0 || bytes > UINT_MAX ||
         (kind == RESOURCE_MATERIAL && bytes % 64) || (g_owner != 0 && g_owner != owner))
@@ -967,6 +1357,16 @@ static int create_placed_resource(int kind, int width, int height, int layers, i
                 sd.Texture2D.MipLevels = r->mips;
             ID3D12Device_CreateShaderResourceView(g_device, res, &sd, r->srv);
         }
+    } else if (kind == RESOURCE_INDEX) {
+        // A default-heap index buffer cannot be inspected through Map.
+        // Only the contiguous prefix copied after a successful fence is valid.
+        r->indices = malloc((size_t)bytes);
+        if (!r->indices) {
+            ID3D12Resource_Release(res);
+            ID3D12Heap_Release(heap);
+            memset(r, 0, sizeof *r);
+            return failure(FAILURE_HEAP_ALLOC, 0);
+        }
     } else if (kind == RESOURCE_MATERIAL) {
         /* NativeSceneMaterial is four float4 values. Expose the cooked
            material buffer as a structured SRV at t2. */
@@ -996,10 +1396,11 @@ static int create_placed_resource(int kind, int width, int height, int layers, i
         dd.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
         ID3D12Device_CreateDepthStencilView(g_device, res, &dd, r->dsv);
     }
-    *out = (uint32_t)slot + 1;
+    *out = native_issue_token(g_resource_tokens, slot);
     return 1;
 }
 uint32_t gfx_d3d12_heap_create(int64_t size, int64_t alignment) {
+    if (!native_token_available()) return failure(FAILURE_RESOURCE_IN_USE, 0);
     if (!gfx_d3d12_active() || size <= 0 || alignment <= 0)
         return 0;
     if (fault_once("heap_once", &g_fault_heap))
@@ -1023,7 +1424,7 @@ uint32_t gfx_d3d12_heap_create(int64_t size, int64_t alignment) {
             g_heaps[i].heap = heap;
             g_heaps[i].size = (UINT64)actual_size;
             g_heaps[i].alignment = (UINT64)requested_alignment;
-            return (uint32_t)i + 1;
+            return native_issue_token(g_heap_tokens, i);
         }
     ID3D12Heap_Release(heap);
     return 0;
@@ -1039,6 +1440,7 @@ uint8_t gfx_d3d12_heap_release(uint32_t heap) {
     return 1;
 }
 uint32_t gfx_d3d12_descriptor_table_create(int capacity) {
+    if (!native_token_available()) return failure(FAILURE_RESOURCE_IN_USE, 0);
     if (!gfx_d3d12_active() || g_table || g_active_queue >= 0 || capacity < 3 || capacity > 4096)
         return 0;
     for (int i = 0; i < D3D12_MAX_TABLES; ++i)
@@ -1054,18 +1456,19 @@ uint32_t gfx_d3d12_descriptor_table_create(int capacity) {
             g_tables[i].capacity = (UINT)capacity;
             g_tables[i].owner = g_owner;
             g_table = &g_tables[i];
-            return (uint32_t)i + 1;
+            return native_issue_token(g_table_tokens, i);
         }
     return 0;
 }
 uint8_t gfx_d3d12_descriptor_table_release(uint32_t table) {
-    if (!table || table > D3D12_MAX_TABLES || !g_tables[table - 1].heap || g_active_queue >= 0)
+    int idx = table_index(table);
+    if (idx < 0 || g_active_queue >= 0)
         return 0;
-    if (g_table != &g_tables[table - 1] || g_queues[0].next_serial > g_queues[0].completed_serial)
+    if (g_table != &g_tables[idx] || g_queues[0].next_serial > g_queues[0].completed_serial)
         return 0;
     g_table = NULL;
-    ID3D12DescriptorHeap_Release(g_tables[table - 1].heap);
-    memset(&g_tables[table - 1], 0, sizeof g_tables[table - 1]);
+    ID3D12DescriptorHeap_Release(g_tables[idx].heap);
+    memset(&g_tables[idx], 0, sizeof g_tables[idx]);
     return 1;
 }
 int32_t gfx_d3d12_owner_acquire(int64_t owner) {
@@ -1081,6 +1484,7 @@ int32_t gfx_d3d12_owner_acquire(int64_t owner) {
     return 1;
 }
 int32_t gfx_d3d12_owner_release(int64_t owner) {
+    if (!gfx_d3d12_active()) return 0;
     if (g_table && g_table->owner == owner)
         return failure(FAILURE_RESOURCE_IN_USE, 0);
     if (owner <= 0 || g_owner != owner || g_active_queue >= 0)
@@ -1094,6 +1498,7 @@ int32_t gfx_d3d12_owner_release(int64_t owner) {
     for (int i = 0; i < D3D12_MAX_PIPELINES; ++i)
         if (g_pipelines[i].pso && g_pipelines[i].owner == owner)
             return failure(FAILURE_RESOURCE_IN_USE, 0);
+    g_profile_serial = 0;
     g_owner = 0;
     return 1;
 }
@@ -1131,7 +1536,12 @@ static int create_upload_buffer(UINT64 size, ID3D12Resource **out) {
                                                           &IID_ID3D12Resource, (void **)out));
 }
 static int begin_upload_if_needed(int64_t owner, int *temporary) {
-    if (!gfx_d3d12_active() || g_active_queue >= 0 || (g_owner && g_owner != owner) ||
+    // Reset waits internally. Never let an upload drain an outstanding frame
+    // after the caller saw a timeout, or disturb a recording in progress.
+    if (g_active_queue >= 0 || pending_upload ||
+        g_queues[QUEUE_DIRECT].next_serial > g_queues[QUEUE_DIRECT].completed_serial)
+        return failure(FAILURE_RESOURCE_IN_USE, 0);
+    if (!gfx_d3d12_active() || (g_owner && g_owner != owner) ||
         !command_reset(QUEUE_DIRECT))
         return 0;
     *temporary = 1;
@@ -1159,6 +1569,42 @@ static int finish_upload(ID3D12Resource *upload) {
     }
     return ok;
 }
+int32_t gfx_d3d12_resource_readback(uint32_t resource, k_gfx_bytes data, int64_t owner) {
+    int i = resource_index(resource);
+    if (!gfx_d3d12_active() || i < 0 || !data.data || data.len <= 0)
+        return failure(FAILURE_INVALID, -2);
+    d3d12_resource_slot *r = &g_resources[i];
+    if (!owner_ok(r, owner) || owner != g_owner)
+        return failure(FAILURE_OWNER_CONFLICT, -2);
+    if (r->kind != RESOURCE_TEXTURE || !r->has_rtv || !r->ready[0] ||
+        r->width <= 0 || r->height <= 0 || (UINT64)data.len != (UINT64)r->width * r->height * 4)
+        return failure(FAILURE_INVALID, -2);
+    if (g_active_queue >= 0 || pending_upload || g_queues[0].next_serial > g_queues[0].completed_serial)
+        return failure(FAILURE_RESOURCE_IN_USE, -2);
+
+    if (r->external) {
+        if (!g_drawable_submitted || !g_drawable_capture || !g_capture_ready)
+            return failure(FAILURE_INVALID, -2);
+        return unpack_readback(r, g_drawable_capture, data) ? 1 : -3;
+    }
+    ID3D12Resource *buffer = new_readback_buffer(r);
+    if (!buffer) return failure(FAILURE_HEAP_ALLOC, -3);
+    int temporary = 0;
+    if (!begin_upload_if_needed(owner, &temporary)) {
+        ID3D12Resource_Release(buffer);
+        return failure(FAILURE_SUBMIT, -3);
+    }
+    D3D12_RESOURCE_STATES prior = r->state;
+    record_readback(r, buffer);
+    transition_resource(r, prior);
+    // finish_upload consumes one reference or retains it for recovery on failure.
+    ID3D12Resource_AddRef(buffer);
+    int ok = finish_upload(buffer);
+    if (ok) ok = unpack_readback(r, buffer, data);
+    ID3D12Resource_Release(buffer);
+    return ok ? 1 : -3;
+}
+
 int32_t gfx_d3d12_resource_upload(uint32_t resource, int64_t offset, k_gfx_bytes data, int64_t owner) {
     int idx = resource_index(resource);
     if (idx < 0 || data.len <= 0 || offset < 0 || !owner_ok(&g_resources[idx], owner) ||
@@ -1200,7 +1646,12 @@ int32_t gfx_d3d12_resource_upload(uint32_t resource, int64_t offset, k_gfx_bytes
         return -3;
     if (g_resources[idx].materials)
         memcpy((uint8_t *)g_resources[idx].materials + offset, data.data, data.len);
-    g_resources[idx].uploaded = offset + data.len;
+    if (g_resources[idx].indices) {
+        memcpy(g_resources[idx].indices + (size_t)offset, data.data, (size_t)data.len);
+        native_indices_changed(&g_resources[idx].index_cache);
+    }
+    const UINT64 end = (UINT64)offset + (UINT64)data.len;
+    if (end > g_resources[idx].uploaded) g_resources[idx].uploaded = end;
     return 1;
 }
 
@@ -1428,14 +1879,19 @@ uint8_t gfx_d3d12_resource_release(uint32_t resource, int64_t owner) {
     if (g_queues[0].next_serial > g_queues[0].completed_serial)
         return failure(FAILURE_RESOURCE_IN_USE, 0);
     if (g_resources[i].external) {
-        if (g_active_queue >= 0 || g_resources[i].state != D3D12_RESOURCE_STATE_PRESENT)
+        if (!g_drawable_submitted || g_active_queue >= 0 ||
+            g_resources[i].state != D3D12_RESOURCE_STATE_PRESENT || (g_drawable_capture && !g_capture_ready))
             return 0;
+        clear_drawable_capture();
         g_resources[i].owner = 0;
+        g_drawable_token = 0;
+        g_drawable_slot = -1;
         return 1;
     }
     if (g_active_queue >= 0 ||
         (g_resources[i].last_serial && g_resources[i].last_serial > g_queues[QUEUE_DIRECT].completed_serial))
         return (uint8_t)failure(FAILURE_RESOURCE_IN_USE, 0);
+    free(g_resources[i].indices);
     free(g_resources[i].materials);
     if (g_resources[i].resource)
         ID3D12Resource_Release(g_resources[i].resource);
@@ -1446,6 +1902,7 @@ uint8_t gfx_d3d12_resource_release(uint32_t resource, int64_t owner) {
 }
 uint32_t gfx_d3d12_sampler_create(int min_filter, int mag_filter, int mip_filter, int wrap_u, int wrap_v,
                                   float anisotropy, int64_t owner) {
+    if (!native_token_available()) return failure(FAILURE_RESOURCE_IN_USE, 0);
     if (!gfx_d3d12_active() || owner <= 0 || (g_owner && g_owner != owner) || g_active_queue >= 0 ||
         (unsigned)wrap_u > 2 || (unsigned)wrap_v > 2 || (unsigned)min_filter > 1 ||
         (unsigned)mag_filter > 1 || (unsigned)mip_filter > 1 || !(anisotropy >= 0 && anisotropy <= 16))
@@ -1466,17 +1923,18 @@ uint32_t gfx_d3d12_sampler_create(int min_filter, int mag_filter, int mip_filter
             ID3D12Device_CreateSampler(g_device, &d, h);
             g_sampler_live[i] = 1;
             g_sampler_owner[i] = owner;
-            return (uint32_t)i + 1;
+            return native_issue_token(g_sampler_tokens, i);
         }
     return 0;
 }
 uint8_t gfx_d3d12_sampler_release(uint32_t sampler, int64_t owner) {
-    if (!sampler || sampler > D3D12_MAX_SAMPLERS || !g_sampler_live[sampler - 1] ||
-        g_sampler_owner[sampler - 1] != owner || g_active_queue >= 0 ||
+    int sampler_slot = sampler_index(sampler);
+    if (sampler_slot < 0 ||
+        g_sampler_owner[sampler_slot] != owner || g_active_queue >= 0 ||
         g_queues[0].next_serial > g_queues[0].completed_serial)
         return 0;
-    g_sampler_live[sampler - 1] = 0;
-    g_sampler_owner[sampler - 1] = 0;
+    g_sampler_live[sampler_slot] = 0;
+    g_sampler_owner[sampler_slot] = 0;
     return 1;
 }
 
@@ -1512,6 +1970,8 @@ static int create_pipeline_objects(int kind, int depth, ID3D12RootSignature **ro
                                "float2(-1,3), float2(3,-1) }; return float4(p[id],0,1); }";
     const char *ps_text =
         "float4 main(float4 p:SV_POSITION,float4 c:COLOR,float2 uv:TEXCOORD0):SV_TARGET{return c;}";
+    // Bind validation and the Metal shader truncate nonnegative layer IDs.
+    // Explicitly select that slice before D3D rounds array coordinates.
     const char *mesh_ps_text =
         "Texture2DArray AlbedoSrgb:register(t0); Texture2DArray AlbedoLinear:register(t1);"
         "StructuredBuffer<float4> Materials:register(t2); SamplerState Samp:register(s0);"
@@ -1519,11 +1979,11 @@ static int create_pipeline_objects(int kind, int depth, ID3D12RootSignature **ro
         "float4 main(float4 p:SV_POSITION,float4 c:COLOR,float2 uv:TEXCOORD0):SV_TARGET{"
         "uint i=MaterialSlot*4;float4 m=Materials[i];float4 l=Materials[i+2];float e=Materials[i+3].x;"
         "float4 a=AlbedoSrgb.Sample(Samp,float3(uv,floor(Materials[i+1].z)));"
-        "float n=l.x<0?0.5:AlbedoLinear.Sample(Samp,float3(uv,l.x)).b;"
-        "float r=l.y<0?0.5:AlbedoLinear.Sample(Samp,float3(uv,l.y)).g;"
-        "float b=l.z<0?0:AlbedoLinear.Sample(Samp,float3(uv,l.z)).b;"
-        "float ao=l.w<0?1:AlbedoLinear.Sample(Samp,float3(uv,l.w)).r;"
-        "float3 emission=e<0?float3(0,0,0):AlbedoSrgb.Sample(Samp,float3(uv,e)).rgb;"
+        "float n=l.x<0?0.5:AlbedoLinear.Sample(Samp,float3(uv,floor(l.x))).b;"
+        "float r=l.y<0?0.5:AlbedoLinear.Sample(Samp,float3(uv,floor(l.y))).g;"
+        "float b=l.z<0?0:AlbedoLinear.Sample(Samp,float3(uv,floor(l.z))).b;"
+        "float ao=l.w<0?1:AlbedoLinear.Sample(Samp,float3(uv,floor(l.w))).r;"
+        "float3 emission=e<0?float3(0,0,0):AlbedoSrgb.Sample(Samp,float3(uv,floor(e))).rgb;"
         "float f=lerp(0.65,1,ao)*lerp(1,0.8,r)*lerp(1,1.05,b)*clamp(n,0.5,1);"
         "return float4((a.rgb*c.rgb*f+emission)*m.rgb,a.a*c.a*m.a);}";
     const char *post_ps_text =
@@ -1695,6 +2155,7 @@ static int create_pipeline_objects(int kind, int depth, ID3D12RootSignature **ro
     return 1;
 }
 uint32_t gfx_d3d12_pipeline_create(int kind, int64_t owner) {
+    if (!native_token_available()) return failure(FAILURE_RESOURCE_IN_USE, 0);
     if (!gfx_d3d12_active() || owner <= 0 || (g_owner != 0 && g_owner != owner) || (kind < 1 || kind > 4))
         return 0;
     for (int i = 0; i < D3D12_MAX_PIPELINES; ++i)
@@ -1716,7 +2177,7 @@ uint32_t gfx_d3d12_pipeline_create(int kind, int64_t owner) {
             g_pipelines[i].pso = pso;
             g_pipelines[i].kind = kind;
             g_pipelines[i].owner = owner;
-            return (uint32_t)i + 1;
+            return native_issue_token(g_pipeline_tokens, i);
         }
     return 0;
 }
@@ -1752,8 +2213,9 @@ int32_t gfx_d3d12_render_encoder_begin(uint32_t resource, int64_t owner) {
     if (g_active_owner != owner || g_active_queue != QUEUE_DIRECT || i < 0 ||
         !owner_ok(&g_resources[i], owner) || !g_resources[i].has_rtv || g_encoder_kind)
         return -2;
-    if (!transition_resource(&g_resources[i], D3D12_RESOURCE_STATE_RENDER_TARGET))
-        return -3;
+    if (g_present_pending && g_resources[i].external) return -2;
+    if (!start_pass_timestamp(K_GFX_NATIVE_PASS_RENDER)) return -2;
+    transition_resource(&g_resources[i], D3D12_RESOURCE_STATE_RENDER_TARGET);
     ID3D12GraphicsCommandList_OMSetRenderTargets(g_queues[QUEUE_DIRECT].list, 1, &g_resources[i].rtv, FALSE,
                                                  NULL);
     start_target(i, 0);
@@ -1763,10 +2225,12 @@ int32_t gfx_d3d12_render_encoder_begin_depth(uint32_t color, uint32_t depth, int
     int ci = resource_index(color), di = resource_index(depth);
     if (g_active_owner != owner || g_active_queue != QUEUE_DIRECT || ci < 0 || di < 0 ||
         !owner_ok(&g_resources[ci], owner) || !owner_ok(&g_resources[di], owner) ||
+        (g_present_pending && g_resources[ci].external) ||
         !g_resources[ci].has_rtv || !g_resources[di].has_dsv ||
         g_resources[di].width != g_resources[ci].width || g_resources[di].height != g_resources[ci].height ||
         g_encoder_kind)
         return -2;
+    if (!start_pass_timestamp(K_GFX_NATIVE_PASS_RENDER)) return -2;
     transition_resource(&g_resources[ci], D3D12_RESOURCE_STATE_RENDER_TARGET);
     transition_resource(&g_resources[di], D3D12_RESOURCE_STATE_DEPTH_WRITE);
     D3D12_CPU_DESCRIPTOR_HANDLE dsv = g_resources[di].dsv;
@@ -1781,6 +2245,7 @@ int32_t gfx_d3d12_compute_encoder_begin(int64_t owner) {
     if ((g_active_queue != QUEUE_DIRECT && g_active_queue != QUEUE_COMPUTE) || g_active_owner != owner ||
         g_encoder_kind)
         return -2;
+    if (!start_pass_timestamp(K_GFX_NATIVE_PASS_COMPUTE)) return -2;
     g_encoder_kind = 2;
     return 1;
 }
@@ -1807,11 +2272,12 @@ static int draw_setup(uint32_t pipeline, uint32_t vertex, int64_t owner, int kin
 }
 static int bind_graphics_descriptors(uint32_t srgb, uint32_t linear, uint32_t material, uint32_t sampler,
                                      int material_slot, int64_t owner, int post) {
+    int sampler_slot = sampler_index(sampler);
     int si = resource_index(srgb), li = resource_index(linear), mi = resource_index(material);
     if (si < 0 || li < 0 || mi < 0 || !owner_ok(&g_resources[si], owner) ||
         !owner_ok(&g_resources[li], owner) || !owner_ok(&g_resources[mi], owner) ||
-        !g_resources[si].has_srv || !g_resources[li].has_srv || !g_resources[mi].has_srv || sampler == 0 ||
-        sampler > D3D12_MAX_SAMPLERS || !g_sampler_live[sampler - 1] || g_sampler_owner[sampler - 1] != owner)
+        !g_resources[si].has_srv || !g_resources[li].has_srv || !g_resources[mi].has_srv ||
+        sampler_slot < 0 || g_sampler_owner[sampler_slot] != owner)
         return 0;
     int ids[3] = {si, li, mi};
     d3d12_resource_slot *m = &g_resources[mi];
@@ -1850,7 +2316,7 @@ static int bind_graphics_descriptors(uint32_t srgb, uint32_t linear, uint32_t ma
     ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(
         cmd, 0, gpu_descriptor_at(heaps[0], g_srv_increment, g_cursor));
     ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(
-        cmd, 1, gpu_descriptor_at(heaps[1], g_sampler_increment, sampler - 1));
+        cmd, 1, gpu_descriptor_at(heaps[1], g_sampler_increment, sampler_slot));
     ID3D12GraphicsCommandList_SetGraphicsRoot32BitConstant(cmd, 2, material_slot, 0);
     g_cursor += D3D12_BIND_SRV_COUNT;
     return 1;
@@ -1868,24 +2334,33 @@ int32_t gfx_d3d12_draw_range(uint32_t pipeline, uint32_t vertex_buffer, int vert
                                             (UINT)instance_count, (UINT)vertex_offset, 0);
     return 1;
 }
+static uint32_t first_sampler_token(int64_t owner) {
+    for (int i = 0; i < D3D12_MAX_SAMPLERS; ++i)
+        if (g_sampler_live[i] && g_sampler_owner[i] == owner)
+            return g_sampler_tokens[i];
+    return 0;
+}
+
 int32_t gfx_d3d12_draw_indexed(uint32_t pipeline, uint32_t vertex_buffer, uint32_t index_buffer,
                                int index_offset, int index_count, uint32_t texture, uint32_t material,
                                int material_slot, int64_t owner) {
-    for (int i = 0; i < D3D12_MAX_SAMPLERS; i++)
-        if (g_sampler_live[i] && g_sampler_owner[i] == owner)
-            return gfx_d3d12_draw_indexed_textures(pipeline, vertex_buffer, index_buffer, index_offset,
-                                                   index_count, texture, texture, material, i + 1,
-                                                   material_slot, owner);
-    return -2;
+    uint32_t sampler = first_sampler_token(owner);
+    if (!sampler) return -2;
+    return gfx_d3d12_draw_indexed_textures(pipeline, vertex_buffer, index_buffer, index_offset,
+                                           index_count, texture, texture, material, sampler,
+                                           material_slot, owner);
 }
 int32_t gfx_d3d12_draw_indexed_textures(uint32_t pipeline, uint32_t vertex_buffer, uint32_t index_buffer,
                                         int index_offset, int index_count, uint32_t srgb, uint32_t linear,
                                         uint32_t material, uint32_t sampler, int material_slot,
                                         int64_t owner) {
-    int ii = resource_index(index_buffer);
-    if (index_offset < 0 || index_count <= 0 || ii < 0 || g_resources[ii].kind != RESOURCE_INDEX ||
-        (UINT64)index_offset + index_count > g_resources[ii].uploaded / 4 ||
-        !draw_setup(pipeline, vertex_buffer, owner, 3) || !owner_ok(&g_resources[ii], owner) ||
+    int ii = resource_index(index_buffer), vi = resource_index(vertex_buffer);
+    if (ii < 0 || vi < 0 || g_resources[ii].kind != RESOURCE_INDEX ||
+        g_resources[vi].kind != RESOURCE_BUFFER || !owner_ok(&g_resources[ii], owner) ||
+        !owner_ok(&g_resources[vi], owner) ||
+        !native_indices_fit(&g_resources[ii].index_cache, g_resources[ii].indices,
+                            g_resources[ii].uploaded, index_offset, index_count, g_resources[vi].uploaded) ||
+        !draw_setup(pipeline, vertex_buffer, owner, 3) ||
         !bind_graphics_descriptors(srgb, linear, material, sampler, material_slot, owner, 0))
         return failure(FAILURE_INVALID, -2);
     transition_resource(&g_resources[ii], D3D12_RESOURCE_STATE_INDEX_BUFFER);
@@ -1908,12 +2383,7 @@ int32_t gfx_d3d12_draw_post(uint32_t pipeline, uint32_t texture, uint32_t materi
     ID3D12GraphicsCommandList_SetGraphicsRootSignature(g_queues[QUEUE_DIRECT].list, g_pipelines[pi].root);
     ID3D12GraphicsCommandList_IASetPrimitiveTopology(g_queues[QUEUE_DIRECT].list,
                                                      D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    uint32_t sampler = 0;
-    for (int i = 0; i < D3D12_MAX_SAMPLERS; ++i)
-        if (g_sampler_live[i] && g_sampler_owner[i] == owner) {
-            sampler = (uint32_t)i + 1;
-            break;
-        }
+    uint32_t sampler = first_sampler_token(owner);
     if (!bind_graphics_descriptors(texture, texture, material, sampler, 0, owner, 1))
         return -2;
     ID3D12GraphicsCommandList_DrawInstanced(g_queues[QUEUE_DIRECT].list, 3, 1, 0, 0);

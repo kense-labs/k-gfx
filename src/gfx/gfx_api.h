@@ -44,6 +44,15 @@ typedef struct {
     int64_t owner;
 } k_gfx_native_indexed_draw_desc;
 
+typedef struct {
+    int64_t serial, gpu_ns, memory_bytes, budget_bytes;
+} k_gfx_native_gpu_sample;
+
+typedef struct {
+    int64_t serial, pass_index, pass_count, kind;
+    int64_t gpu_ns, vertex_ns, fragment_ns;
+} k_gfx_native_gpu_pass;
+
 typedef struct { uint32_t id; } k_gfx_buffer;
 typedef struct { uint32_t id; } k_gfx_texture;
 typedef struct { uint32_t id; } k_gfx_sampler;
@@ -110,7 +119,7 @@ typedef struct {
 } k_gfx_pipeline_desc;
 
 typedef struct {
-    k_gfx_texture color[4];    /* the targets, up to the first 0 */
+    k_gfx_texture color[4];    /* contiguous targets, no holes */
     k_gfx_texture resolve[4];  /* for a multisampled target, where it resolves to */
     k_gfx_texture depth;       /* 0: none */
     int32_t layer, mip;         /* of the color targets */
@@ -134,6 +143,13 @@ typedef struct {
     int64_t render_passes;
     int64_t bytes_uploaded;
 } k_gfx_frame_stats;
+
+typedef struct {
+    int64_t warm_hits, warm_creates, warm_rejects;
+    int64_t bind_hits, bind_creates, bind_rejects;
+    int64_t warmed_bind_hits;
+    int64_t warm_create_ns, bind_create_ns;
+} k_gfx_pipeline_stats;
 
 typedef struct {
     uint8_t has_dxil;
@@ -201,9 +217,14 @@ typedef struct {
     X(int64_t, k_gfx_frame_count, (void)) \
     X(int64_t, k_gfx_open_count, (void)) \
     X(void, k_gfx_get_stats, (k_gfx_frame_stats *out)) \
+    X(uint8_t, k_gfx_pipeline_stats_read, (k_gfx_pipeline p, k_gfx_pipeline_stats *out)) \
     X(void, k_gfx_reset_stats, (void)) \
     X(void, k_gfx_get_caps, (k_gfx_device_caps *out)) \
     X(int32_t, k_gfx_backend_kind, (void)) \
+    X(int32_t, k_gfx_native_pass_profile_begin, (int64_t wait, int64_t signal, int64_t owner)) \
+    X(int32_t, k_gfx_native_get_gpu_pass, (int64_t serial, int64_t owner, int32_t index, k_gfx_native_gpu_pass *out)) \
+    X(int32_t, k_gfx_native_profiled_begin, (int64_t wait, int64_t signal, int64_t owner)) \
+    X(int32_t, k_gfx_native_get_gpu_sample, (int64_t serial, int64_t owner, k_gfx_native_gpu_sample *out)) \
     X(int64_t, k_gfx_native_next_serial, (void)) \
     X(uint8_t, k_gfx_native_operation_supported, (int32_t operation)) \
     X(int32_t, k_gfx_native_queue_submit, (int32_t queue, int64_t wait_serial, int64_t signal_serial)) \
@@ -247,8 +268,10 @@ typedef struct {
     X(int32_t, k_gfx_native_draw_post, (uint32_t pipeline, uint32_t texture, uint32_t material, int64_t owner)) \
     X(int32_t, k_gfx_native_dispatch, (uint32_t pipeline, int32_t x, int32_t y, int32_t z, int64_t owner)) \
     X(uint8_t, k_gfx_native_swapchain_available, (void)) \
+    X(uint8_t, k_gfx_native_window_resize, (int32_t width, int32_t height, int64_t owner)) \
     X(uint32_t, k_gfx_native_swapchain_acquire, (int32_t width, int32_t height, int64_t owner)) \
     X(uint8_t, k_gfx_native_swapchain_present, (uint32_t resource, int64_t owner)) \
+    X(uint8_t, k_gfx_native_swapchain_present_capture, (uint32_t resource, int64_t owner)) \
     X(uint8_t, k_gfx_native_recover, (int32_t width, int32_t height)) \
     X(int32_t, k_gfx_native_failure_code, (void)) \
     X(int64_t, k_gfx_native_failure_count, (void)) \
@@ -421,6 +444,9 @@ K_GFX_API(K_GFX_PROTO)
     X(i32, QUEUE_COPY, 2) \
     X(i32, RHI_UNSUPPORTED, -1) \
     X(i32, RHI_INVALID, -2) \
+    X(i32, NATIVE_PASS_LIMIT, 32) \
+    X(i32, NATIVE_PASS_RENDER, 1) \
+    X(i32, NATIVE_PASS_COMPUTE, 2) \
     X(i32, NATIVE_OP_QUEUE_SUBMIT, 1) \
     X(i32, NATIVE_OP_FENCE_WAIT, 2) \
     X(i32, NATIVE_OP_HEAP_ALIAS, 3) \

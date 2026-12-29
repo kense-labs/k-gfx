@@ -582,9 +582,41 @@ static SDL_GPUColorTargetBlendState gfx_blend(int32_t mode) {
     return b;
 }
 
-SDL_GPUGraphicsPipeline *gfx_pipeline_for(gfx_pipeline_slot *p, const gfx_targets *t) {
-    for (int i = 0; i < p->nvariants; i++)
-        if (!memcmp(&p->variants[i].targets, t, sizeof *t)) return p->variants[i].p;
+uint8_t k_gfx_pipeline_stats_read(k_gfx_pipeline h, k_gfx_pipeline_stats *out) {
+    if (!out) return gfx_fail("pipeline_stats: missing output");
+    SDL_zerop(out);
+    if (!gfx.dev) return gfx_fail("pipeline_stats: device is not open");
+    gfx_pipeline_slot *p = (gfx_pipeline_slot *)gfx_table_find(&gfx.pipelines, h.id);
+    if (!p) return gfx_fail("pipeline_stats: invalid pipeline");
+    *out = p->stats;
+    return 1;
+}
+
+/* Compare fields, never padding. Only the active MRT prefix is significant. */
+static bool gfx_same_targets(const gfx_targets *a, const gfx_targets *b) {
+    return a->ncolor == b->ncolor && a->samples == b->samples &&
+           a->has_depth == b->has_depth && (!a->has_depth || a->depth == b->depth) &&
+           !memcmp(a->color, b->color, (size_t)a->ncolor * sizeof(a->color[0]));
+}
+
+SDL_GPUGraphicsPipeline *gfx_pipeline_for(gfx_pipeline_slot *p, const gfx_targets *t, bool warm) {
+    if ((p->desc.depth_test || p->desc.depth_write) && !t->has_depth) {
+        if (warm) gfx_fail("warm_pipeline: depth test or write requires a depth target");
+        else gfx_misuse("bind_pipeline: depth test or write requires a depth target");
+        return NULL;
+    }
+    for (int i = 0; i < p->nvariants; i++) {
+        gfx_variant *v = &p->variants[i];
+        if (!gfx_same_targets(&v->targets, t)) continue;
+        if (warm) {
+            p->stats.warm_hits++;
+            v->warmed = true;
+        } else {
+            p->stats.bind_hits++;
+            if (v->warmed) p->stats.warmed_bind_hits++;
+        }
+        return v->p;
+    }
     if (p->nvariants == GFX_MAX_VARIANTS) {
         gfx_misuse("a pipeline drawn into more than %d different combinations of target formats",
                    GFX_MAX_VARIANTS);
@@ -623,13 +655,23 @@ SDL_GPUGraphicsPipeline *gfx_pipeline_for(gfx_pipeline_slot *p, const gfx_target
     ci.target_info.num_color_targets = (Uint32)t->ncolor;
     ci.target_info.depth_stencil_format = t->depth;
     ci.target_info.has_depth_stencil_target = t->has_depth;
+    const Uint64 start = SDL_GetTicksNS();
     SDL_GPUGraphicsPipeline *gp = gfx_cov_fi("pkg.gfx.create_pipe") ? NULL
                                 : SDL_CreateGPUGraphicsPipeline(gfx.dev, &ci);
     if (!gp) {
         gfx_misuse("creating a pipeline: %s", SDL_GetError());
         return NULL;
     }
+    const int64_t elapsed = (int64_t)(SDL_GetTicksNS() - start);
+    if (warm) {
+        p->stats.warm_creates++;
+        p->stats.warm_create_ns += elapsed;
+    } else {
+        p->stats.bind_creates++;
+        p->stats.bind_create_ns += elapsed;
+    }
     gfx_variant *v = &p->variants[p->nvariants++];
+    v->warmed = warm;
     v->targets = *t;
     v->p = gp;
     return gp;
@@ -670,59 +712,18 @@ k_gfx_pipeline k_gfx_create_pipeline(k_gfx_bytes vs, k_gfx_bytes fs,
    unchanged for callers that do not opt into warm-up. */
 uint8_t k_gfx_warm_pipeline(k_gfx_pipeline h, const k_gfx_pass_desc *d) {
     if (!gfx_need_device("warm_pipeline")) return 0;
-    if (!d) return gfx_fail("warm_pipeline: missing pass description");
-    if (gfx.pass || gfx.cpass)
-        return gfx_misuse("warm_pipeline must run outside a render or compute pass");
     gfx_pipeline_slot *p = (gfx_pipeline_slot *)gfx_table_get(&gfx.pipelines, h.id);
     if (!p) return 0;
-
-    gfx_targets t;
-    SDL_zero(t);
-    t.samples = SDL_GPU_SAMPLECOUNT_1;
-    uint32_t w = 0, height = 0;
-    int32_t samples = 0;
-    for (int i = 0; i < 4 && d->color[i].id; i++) {
-        gfx_texture_slot *s = gfx_texture_slot_of(d->color[i]);
-        if (!s) return 0;
-        if (!(s->usage & SDL_GPU_TEXTUREUSAGE_COLOR_TARGET))
-            return gfx_fail("warm_pipeline: color target %d lacks COLOR_TARGET usage", i);
-        int32_t layers = s->desc.kind == K_GFX_TEXTURE_CUBE ? 6
-                       : s->desc.kind == K_GFX_TEXTURE_2D ? 1 : s->desc.depth;
-        if (d->mip < 0 || d->mip >= s->desc.mips || d->layer < 0 || d->layer >= layers)
-            return gfx_fail("warm_pipeline: color target %d has no mip %d, layer %d", i,
-                            d->mip, d->layer);
-        uint32_t tw = (uint32_t)s->desc.width >> d->mip;
-        uint32_t th = (uint32_t)s->desc.height >> d->mip;
-        tw = tw ? tw : 1;
-        th = th ? th : 1;
-        if (i && (tw != w || th != height || s->desc.samples != samples))
-            return gfx_fail("warm_pipeline: color targets differ in size or sample count");
-        w = tw;
-        height = th;
-        samples = s->desc.samples;
-        t.color[i] = s->format;
-        t.ncolor = i + 1;
+    if (gfx.pass || gfx.cpass) {
+        p->stats.warm_rejects++;
+        return gfx_misuse("warm_pipeline must run outside a render or compute pass");
     }
-    if (d->depth.id) {
-        gfx_texture_slot *s = gfx_texture_slot_of(d->depth);
-        if (!s) return 0;
-        if (!(s->usage & SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET))
-            return gfx_fail("warm_pipeline: depth target lacks DEPTH_TARGET usage");
-        if (t.ncolor && (uint32_t)s->desc.width != w)
-            return gfx_fail("warm_pipeline: depth and color target widths differ");
-        if (t.ncolor && (uint32_t)s->desc.height != height)
-            return gfx_fail("warm_pipeline: depth and color target heights differ");
-        if (t.ncolor && s->desc.samples != samples)
-            return gfx_fail("warm_pipeline: depth and color sample counts differ");
-        t.has_depth = true;
-        t.depth = s->format;
-        if (!t.ncolor) samples = s->desc.samples;
+    gfx_pass_layout layout;
+    if (!gfx_describe_pass(d, &layout, true) || !gfx_pipeline_for(p, &layout.targets, true)) {
+        p->stats.warm_rejects++;
+        return 0;
     }
-    if (!t.ncolor && !t.has_depth)
-        return gfx_fail("warm_pipeline: pass has no color or depth target");
-    t.samples = samples == 8 ? SDL_GPU_SAMPLECOUNT_8 : samples == 4 ? SDL_GPU_SAMPLECOUNT_4
-              : samples == 2 ? SDL_GPU_SAMPLECOUNT_2 : SDL_GPU_SAMPLECOUNT_1;
-    return gfx_pipeline_for(p, &t) != NULL;
+    return 1;
 }
 
 static void gfx_free_pipeline(void *item) {
@@ -735,7 +736,7 @@ void k_gfx_release_pipeline(k_gfx_pipeline p) {
     if (!gfx_need_device("release_pipeline")) return;
     gfx_pipeline_slot *s = (gfx_pipeline_slot *)gfx_table_get(&gfx.pipelines, p.id);
     if (!s) return;
-    if (gfx.pipeline == s) gfx.pipeline = NULL;
+    if (gfx.pipeline.id == p.id) gfx.pipeline.id = 0;
     gfx_free_pipeline(s);
     gfx_table_remove(&gfx.pipelines, p.id);
 }
@@ -899,7 +900,7 @@ void k_gfx_release_compute_pipeline(k_gfx_compute_pipeline p) {
     if (!gfx_need_device("release_compute_pipeline")) return;
     gfx_compute_slot *s = (gfx_compute_slot *)gfx_table_get(&gfx.computes, p.id);
     if (!s) return;
-    if (gfx.compute == s) gfx.compute = NULL;
+    if (gfx.compute.id == p.id) gfx.compute.id = 0;
     gfx_free_compute(s);
     gfx_table_remove(&gfx.computes, p.id);
 }

@@ -160,7 +160,17 @@ typedef struct {
 
 typedef struct {
     gfx_targets targets;
+    gfx_texture_slot *color[4], *resolve[4], *depth;
+    uint32_t width, height;
+    bool resolving;
+} gfx_pass_layout;
+
+bool gfx_describe_pass(const k_gfx_pass_desc *d, gfx_pass_layout *layout, bool warm);
+
+typedef struct {
+    gfx_targets targets;
     SDL_GPUGraphicsPipeline *p;
+    bool warmed;
 } gfx_variant;
 
 #define GFX_MAX_VARIANTS 16
@@ -175,6 +185,7 @@ typedef struct {
     uint32_t vbuf_mask;         /* which vertex buffer slots a draw needs */
     gfx_variant variants[GFX_MAX_VARIANTS];
     int nvariants;
+    k_gfx_pipeline_stats stats;
 } gfx_pipeline_slot;
 
 typedef struct {
@@ -217,8 +228,9 @@ typedef struct {
     int64_t copy_passes;
     int64_t vram_bytes;
     gfx_targets targets;                /* of the render pass */
-    gfx_pipeline_slot *pipeline;        /* bound in the render pass */
-    gfx_compute_slot *compute;          /* bound in the compute pass */
+    /* Slot arrays can grow during a pass. Retain generation-checked IDs. */
+    k_gfx_pipeline pipeline;
+    k_gfx_compute_pipeline compute;
     /* Bound slots, by stage, since the pass began; checked at a draw. */
     uint32_t samplers_bound[GFX_STAGES], textures_bound[GFX_STAGES], buffers_bound[GFX_STAGES];
     uint32_t vbufs_bound;
@@ -334,7 +346,7 @@ bool gfx_create_screen(int w, int h);
 bool gfx_have_dxbc(void);
 bool gfx_have_dxil(void);
 /* The SDL pipeline for drawing `p` into targets `t`, created on first use. */
-SDL_GPUGraphicsPipeline *gfx_pipeline_for(gfx_pipeline_slot *p, const gfx_targets *t);
+SDL_GPUGraphicsPipeline *gfx_pipeline_for(gfx_pipeline_slot *p, const gfx_targets *t, bool warm);
 
 /* Reads a blob's header and reflection; a misuse if it is not one. */
 bool gfx_read_blob(k_gfx_bytes blob, k_gfx_blob_header *h, gfx_shader_info *info);
