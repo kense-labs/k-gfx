@@ -610,7 +610,7 @@ fn sha256_compress(chunk: const u8[64], h: u32[8]&) {
     for i in 16 {
         let j = i * 4;
         w[i] = ((chunk[j] as u32) << 24) | ((chunk[j + 1] as u32) << 16) |
-               ((chunk[j + 2] as u32) << 8) | (chunk[j + 3] as u32);
+               ((chunk[j + 2] as u32) << 8) | chunk[j + 3];
     }
     for i in 16..64 {
         let x = w[i - 15];
@@ -815,14 +815,14 @@ fn manifest_push_u64(out: u8[>..]&, value: u64) {
 
 fn manifest_read_u32(bytes: const u8[:], offset: i64) -> u32 {
     ((bytes[offset] as u32) << 24) | ((bytes[offset + 1] as u32) << 16) |
-    ((bytes[offset + 2] as u32) << 8) | (bytes[offset + 3] as u32)
+    ((bytes[offset + 2] as u32) << 8) | bytes[offset + 3]
 }
 
 fn manifest_read_u64(bytes: const u8[:], offset: i64) -> u64 {
     ((bytes[offset] as u64) << 56) | ((bytes[offset + 1] as u64) << 48) |
     ((bytes[offset + 2] as u64) << 40) | ((bytes[offset + 3] as u64) << 32) |
     ((bytes[offset + 4] as u64) << 24) | ((bytes[offset + 5] as u64) << 16) |
-    ((bytes[offset + 6] as u64) << 8) | (bytes[offset + 7] as u64)
+    ((bytes[offset + 6] as u64) << 8) | bytes[offset + 7]
 }
 
 fn artifact_manifest_encode_header(h: const ArtifactManifestHeader, out: u8[>..]&) -> bool {
@@ -1676,6 +1676,16 @@ extern fn text_input(on: bool) = "k_gfx_text_input";
 // Position the platform IME candidate window relative to the active text field
 // in window coordinates (x, y, w, h) and horizontal cursor offset.
 extern fn set_text_input_area(x: i64, y: i64, w: i64, h: i64, cursor: i64) -> bool = "k_gfx_set_text_input_area";
+extern fn text_editing_into(out: u8[:]) -> i64 = "k_gfx_text_editing";
+// Active IME preedit composition string (empty when not composing).
+fn text_editing() -> u8[>..] {
+    var out: u8[>..] = [];
+    let n = text_editing_into(out);
+    if n <= 0 { return out; }
+    out.resize(n, 0);
+    let _ = text_editing_into(out);
+    out
+}
 // The scancode of the key of that name, as key_down takes it, 0 for none;
 // and the name the platform has for a key, as a label to show.
 extern fn scancode(name: const u8[:]) -> i64 = "k_gfx_scancode";

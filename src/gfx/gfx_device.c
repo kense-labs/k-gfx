@@ -1183,7 +1183,19 @@ uint8_t k_gfx_frame(void) {
                 gfx_key_event(e.key.scancode, e.key.key, e.key.down, e.key.repeat);
             } break;
             case SDL_EVENT_TEXT_INPUT:
+                gfx.ime_len = 0;
                 if (gfx.focused) gfx_text_events(e.text.text);
+                break;
+            case SDL_EVENT_TEXT_EDITING:
+                if (gfx.focused && e.edit.text) {
+                    size_t n = strlen(e.edit.text);
+                    if (n >= sizeof(gfx.ime_text)) n = sizeof(gfx.ime_text) - 1;
+                    memcpy(gfx.ime_text, e.edit.text, n);
+                    gfx.ime_text[n] = 0;
+                    gfx.ime_len = (int64_t)n;
+                } else {
+                    gfx.ime_len = 0;
+                }
                 break;
             case SDL_EVENT_MOUSE_MOTION: {
                 if (!gfx.focused) break;
@@ -1234,6 +1246,7 @@ uint8_t k_gfx_frame(void) {
                 break;
             case SDL_EVENT_WINDOW_FOCUS_GAINED:
             case SDL_EVENT_WINDOW_FOCUS_LOST:
+                if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST) gfx.ime_len = 0;
                 if (gfx_own_window(&e)) gfx_focus(e.type == SDL_EVENT_WINDOW_FOCUS_GAINED);
                 break;
             case SDL_EVENT_WINDOW_RESIZED:
@@ -2303,6 +2316,7 @@ int64_t k_gfx_events(k_gfx_event_slice out) {
 
 void k_gfx_text_input(uint8_t on) {
     if (!gfx_need_open("text_input") || !gfx.window) return;
+    if (!on) gfx.ime_len = 0;
     if (on) SDL_StartTextInput(gfx.window);
     else SDL_StopTextInput(gfx.window);
 }
@@ -2315,6 +2329,16 @@ uint8_t k_gfx_set_text_input_area(int64_t x, int64_t y, int64_t w, int64_t h, in
     r.w = w > 0 ? (int)w : 0;
     r.h = h > 0 ? (int)h : 0;
     return SDL_SetTextInputArea(gfx.window, &r, (int)cursor) || gfx_sdl_fail("set_text_input_area");
+}
+
+int64_t k_gfx_text_editing(k_gfx_bytes out) {
+    if (!gfx.window || gfx.ime_len <= 0) return 0;
+    int64_t n = gfx.ime_len;
+    if (out.data && out.len > 0) {
+        int64_t k = n < out.len ? n : out.len;
+        memcpy(out.data, gfx.ime_text, (size_t)k);
+    }
+    return n;
 }
 
 /* Text as if typed, seen at the next frame(): a user event in the queue

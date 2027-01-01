@@ -319,6 +319,7 @@ typedef struct {
     X(int64_t, k_gfx_events, (k_gfx_event_slice out)) \
     X(void, k_gfx_text_input, (uint8_t on)) \
     X(uint8_t, k_gfx_set_text_input_area, (int64_t x, int64_t y, int64_t w, int64_t h, int64_t cursor)) \
+    X(int64_t, k_gfx_text_editing, (k_gfx_bytes out)) \
     X(uint8_t, k_gfx_inject_text, (k_gfx_bytes text)) \
     X(int64_t, k_gfx_scancode, (k_gfx_bytes name)) \
     X(int64_t, k_gfx_key_name, (int64_t scancode, k_gfx_bytes out)) \

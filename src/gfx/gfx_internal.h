@@ -275,6 +275,9 @@ typedef struct {
     uint32_t inject_event;
     /* The clipboard without a window: no one else is at it. */
     char *clipboard;
+    /* Active IME composition (preedit) text from SDL_EVENT_TEXT_EDITING. */
+    char ime_text[256];
+    int64_t ime_len;
 
     uint64_t start_ns, last_ns;
     double delta;
