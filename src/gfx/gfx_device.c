@@ -2307,6 +2307,16 @@ void k_gfx_text_input(uint8_t on) {
     else SDL_StopTextInput(gfx.window);
 }
 
+uint8_t k_gfx_set_text_input_area(int64_t x, int64_t y, int64_t w, int64_t h, int64_t cursor) {
+    if (!gfx_need_open("set_text_input_area") || !gfx.window) return 1;
+    SDL_Rect r;
+    r.x = (int)x;
+    r.y = (int)y;
+    r.w = w > 0 ? (int)w : 0;
+    r.h = h > 0 ? (int)h : 0;
+    return SDL_SetTextInputArea(gfx.window, &r, (int)cursor) || gfx_sdl_fail("set_text_input_area");
+}
+
 /* Text as if typed, seen at the next frame(): a user event in the queue
    keeps its place among injected keys and clicks. */
 uint8_t k_gfx_inject_text(k_gfx_bytes text) {

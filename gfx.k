@@ -1673,6 +1673,9 @@ fn events() -> Event[>..] {
 // Typed text comes as EVENT_TEXT only while text input is on: off by
 // default, since on some platforms it shows an on-screen keyboard.
 extern fn text_input(on: bool) = "k_gfx_text_input";
+// Position the platform IME candidate window relative to the active text field
+// in window coordinates (x, y, w, h) and horizontal cursor offset.
+extern fn set_text_input_area(x: i64, y: i64, w: i64, h: i64, cursor: i64) -> bool = "k_gfx_set_text_input_area";
 // The scancode of the key of that name, as key_down takes it, 0 for none;
 // and the name the platform has for a key, as a label to show.
 extern fn scancode(name: const u8[:]) -> i64 = "k_gfx_scancode";
